@@ -652,35 +652,18 @@ impl Module for Settings {
                     / Category::ALL.len() as f64)
                     .clamp(self.s(56.0), self.s(96.0));
                 for category in Category::ALL {
-                    // Hover: the card under the pointer gets a lighter fill and
-                    // a primary border so the user sees what they are about to
-                    // click.
+                    // Android-style state fill, no outline: idle = subtle card,
+                    // hover = soft tint, active = stronger tint.
                     let hovered = self.hovered == Some(Action::SelectCategory(category));
-                    fill_rounded(
-                        cr,
-                        nav_x,
-                        nav_y,
-                        nav_w,
-                        row_h,
-                        theme.rounding.normal as f64,
-                        if hovered {
-                            theme.colors.layer2_hover
-                        } else {
-                            theme.colors.layer1_base
-                        },
-                    );
-                    if hovered {
-                        stroke_rounded(
-                            cr,
-                            nav_x,
-                            nav_y,
-                            nav_w,
-                            row_h,
-                            theme.rounding.normal as f64,
-                            1.5,
-                            theme.colors.primary,
-                        );
-                    }
+                    let active = self.open_category == Some(category);
+                    let fill = if active {
+                        theme.colors.primary_container
+                    } else if hovered {
+                        theme.colors.layer2_hover
+                    } else {
+                        theme.colors.layer1_base
+                    };
+                    fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.normal as f64, fill);
                     // Coloured icon disc.
                     let disc = self.s(38.0);
                     let tx = nav_x + self.s(14.0);
@@ -807,8 +790,12 @@ impl Module for Settings {
                     .clamp(self.s(44.0), self.s(72.0));
                 for page in category.pages() {
                     let selected = page == self.page;
+                    let hovered = self.hovered == Some(Action::SelectPage(page));
+                    // Android-style: selected = strong tint, hover = soft tint.
                     let bg = if selected {
                         theme.colors.primary_container
+                    } else if hovered {
+                        theme.colors.layer2_hover
                     } else {
                         theme.colors.layer1_base
                     };

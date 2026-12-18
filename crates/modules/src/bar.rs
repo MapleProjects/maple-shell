@@ -111,6 +111,11 @@ pub struct Bar {
     resources_hit: Option<(f64, f64, f64, f64)>,
     /// Rects of the status icons, bottom-up.
     status_hits: Vec<(f64, f64, f64, f64)>,
+    /// Animated slot position of the active-workspace indicator. Slides from
+    /// the old workspace to the new one instead of jumping.
+    indicator_slot: f64,
+    /// Target slot the indicator is animating towards.
+    indicator_target: f64,
 }
 
 /// Base index for status-icon hover tracking.
@@ -163,7 +168,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new() }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0 }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -285,16 +290,8 @@ impl Module for Bar {
 
             let ws_hovered = self.hovered == Some(idx);
             if active {
-                // Active workspace: primary pill.
-                fill_rounded(
-                    cr,
-                    cx - pill / 2.0,
-                    cy - pill / 2.0,
-                    pill,
-                    pill,
-                    theme.rounding.full as f64,
-                    theme.colors.primary,
-                );
+                // The active pill is drawn once, after the loop, at the
+                // animated slot so it slides between workspaces.
                 if ws_hovered {
                     stroke_rounded(
                         cr,
@@ -400,6 +397,23 @@ impl Module for Bar {
                 );
             }
             y += ws_button;
+        }
+
+        // Sliding active-workspace indicator: one pill that animates from the
+        // previous slot to the new one (Android-style smooth transition).
+        if !ws_list.is_empty() {
+            let slot_h = ws_button;
+            let pill = theme.px(22.0);
+            let iy = theme.px(16.0) + self.indicator_slot * slot_h + slot_h / 2.0;
+            fill_rounded(
+                cr,
+                cx - pill / 2.0,
+                iy - pill / 2.0,
+                pill,
+                pill,
+                theme.rounding.full as f64,
+                theme.colors.primary,
+            );
         }
 
         // Block indicator (1-5 / 6-10 / …) so the user knows the bar is
@@ -672,6 +686,13 @@ impl Module for Bar {
                 self.state.clock_hour = current_hour();
                 self.state.clock_minute = current_minute();
                 self.state.clock_date = current_date();
+                // Slide the indicator towards its target (ease-out).
+                let diff = self.indicator_target - self.indicator_slot;
+                if diff.abs() > 0.01 {
+                    self.indicator_slot += diff * 0.35;
+                } else {
+                    self.indicator_slot = self.indicator_target;
+                }
                 Flow::Redraw
             }
             ModuleEvent::Bus(msg) => match msg.topic.as_str() {
@@ -712,6 +733,11 @@ impl Module for Bar {
                             for w in self.state.workspaces.iter_mut() {
                                 w.active = w.id == ws;
                             }
+                            // Animate the indicator towards the new slot.
+                            let shown = self.config.workspaces.shown.max(1) as i64;
+                            let group = ((ws.max(1) - 1) / shown) as i64;
+                            let first = group * shown + 1;
+                            self.indicator_target = (ws - first).max(0) as f64;
                         }
                     }
                     Flow::Redraw

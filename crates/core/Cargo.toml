@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 libc = { workspace = true }
 smithay-client-toolkit = { workspace = true }
 wayland-client = { workspace = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 calloop = { workspace = true }
 calloop-wayland-source = { workspace = true }
 pangocairo = { workspace = true }

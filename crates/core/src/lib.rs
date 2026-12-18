@@ -38,7 +38,12 @@ use smithay_client_toolkit::{
 use std::time::Duration;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use smithay_client_toolkit::globals::GlobalData;
 use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
 
 /// Geometry of the surface in logical pixels.
 #[derive(Debug, Clone, Copy, Default)]
@@ -220,6 +225,11 @@ pub struct LayerApp {
     modifiers: Modifiers,
     pointer_pos: (f64, f64),
 
+    /// cursor-shape-v1 device. Setting a shape on pointer enter makes the
+    /// cursor visible over our own surfaces; without it the pointer is
+    /// invisible while hovering the bar over a fullscreen/native game.
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     spec: Spec,
     module: Box<dyn Module>,
     theme: Theme,
@@ -316,6 +326,11 @@ impl LayerApp {
                 .map_err(|e| anyhow::anyhow!("insert tick source: {e:?}"))?;
         }
 
+        // Bind cursor-shape-v1 so we can set a cursor shape on pointer enter.
+        let cursor_shape_device = globals
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=2, GlobalData)
+            .ok();
+
         let mut app = LayerApp {
             registry_state: RegistryState::new(&globals),
             seat_state: SeatState::new(&globals, &qh),
@@ -329,6 +344,8 @@ impl LayerApp {
             pointer: None,
             modifiers: Modifiers::default(),
             pointer_pos: (0.0, 0.0),
+            cursor_shape_manager: cursor_shape_device,
+            cursor_shape_device: None,
             spec,
             module,
             theme,
@@ -726,7 +743,30 @@ impl PointerHandler for LayerApp {
     ) {
         for event in events {
             match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                PointerEventKind::Enter { serial, .. } => {
+                    self.pointer_pos = event.position;
+                    // Make the cursor visible over our surface: without this the
+                    // pointer is functionally there (events arrive) but never
+                    // painted when it lands on the bar/dock.
+                    if self.cursor_shape_device.is_none() {
+                        if let (Some(mgr), Some(ptr)) =
+                            (self.cursor_shape_manager.as_ref(), self.pointer.as_ref())
+                        {
+                            let device =
+                                mgr.get_pointer(ptr, &self.qh, smithay_client_toolkit::globals::GlobalData);
+                            self.cursor_shape_device = Some(device);
+                        }
+                    }
+                    if let Some(device) = self.cursor_shape_device.as_ref() {
+                        device.set_shape(serial, Shape::Default);
+                    }
+                    let flow = self.module.event(
+                        ModuleEvent::PointerMove(event.position.0, event.position.1),
+                        &self.theme,
+                    );
+                    self.apply_flow(flow);
+                }
+                PointerEventKind::Motion { .. } => {
                     self.pointer_pos = event.position;
                     let flow = self.module.event(
                         ModuleEvent::PointerMove(event.position.0, event.position.1),
