@@ -380,7 +380,13 @@ impl LayerApp {
         layer.set_size(req_w.unwrap_or(0), req_h.unwrap_or(0));
         layer.commit();
 
-        let pool = SlotPool::new(1920 * 1080 * 4, &self.shm).expect("create wl_shm pool");
+        // Size the pool to the surface, not to a full 1080p screen: a 410x400
+        // popup was reserving 8.3 MB. One slot is enough; SlotPool grows on
+        // demand (see `pool.resize` in `configure`).
+        let pool_w = req_w.unwrap_or(1920) as usize;
+        let pool_h = req_h.unwrap_or(1080) as usize;
+        let pool_bytes = (pool_w * pool_h * 4).max(64 * 1024);
+        let pool = SlotPool::new(pool_bytes, &self.shm).expect("create wl_shm pool");
         self.surface = Some(ActiveSurface {
             layer,
             pool,
