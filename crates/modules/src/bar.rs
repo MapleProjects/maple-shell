@@ -1,0 +1,786 @@
+//! Bar module — vertical bar on the left edge, redesigned with clear zones.
+//!
+//! Based on end4-pC's look (46px wide, transparent over the wallpaper,
+//! Material Symbols, theme tokens) but with a cleaner distribution:
+//!
+//!   ┌──────┐
+//!   │  ●   │  ZONA 1 — workspaces (pill activo + dots)
+//!   │  ●   │
+//!   │ ──── │  divisor
+//!   │  ◔   │  ZONA 2 — recursos (CPU / RAM)
+//!   │      │
+//!   │ 14   │  ZONA 3 — reloj (hora apilada + fecha)
+//!   │ 41   │
+//!   │ 18/12│
+//!   │      │
+//!   │ ──── │  divisor
+//!   │  🔊  │  ZONA 4 — estado (volumen, wifi, bluetooth, batería)
+//!   │  📶  │
+//!   │  ᛒ   │
+//!   │ ──── │  divisor
+//!   │  ⏻   │  ZONA 5 — power
+//!   └──────┘
+//!
+//! Every color, radius, size and font comes from the shared [`Theme`].
+
+use maple_core::render::{
+    draw_icon, draw_text, fill_rounded, measure_text, paint_circular_outline,
+    paint_circular_progress,
+};
+use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
+use maple_theme::Theme;
+use pangocairo::cairo::Context;
+use pangocairo::pango;
+use std::time::Duration;
+
+/// Static surface description: left edge, full height, 46px wide.
+pub fn spec() -> maple_core::Spec {
+    // The width is resolved from the theme at runtime (see `surface_size`), so
+    // the UI scale slider resizes the bar without restarting the process.
+    let theme = maple_config::Config::load().map(|c| c.theme()).unwrap_or_default();
+    let width = theme.pxi(theme.sizes.vertical_bar_width as f64);
+    maple_core::Spec::new(
+        "maple-bar",
+        smithay_client_toolkit::shell::wlr_layer::Layer::Top,
+        smithay_client_toolkit::shell::wlr_layer::Anchor::TOP
+            | smithay_client_toolkit::shell::wlr_layer::Anchor::BOTTOM
+            | smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT,
+    )
+    .size(Some(width), None)
+    .exclusive_zone(width as i32)
+    .tick(Duration::from_secs(1))
+    .topics(&[
+        "hyprland.",
+        "resources.",
+        "clock.",
+        "audio.",
+        "network.",
+        "bluetooth.",
+        "battery.",
+        "weather.",
+        "theme.",
+    ])
+}
+
+#[derive(Debug, Clone, Default)]
+struct Workspace {
+    id: i64,
+    #[allow(dead_code)]
+    name: String,
+    active: bool,
+    windows: u8,
+    /// Window classes on this workspace, in stacking order.
+    classes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BarState {
+    workspaces: Vec<Workspace>,
+    active_workspace: i64,
+    clock_hour: String,
+    clock_minute: String,
+    clock_date: String,
+    cpu_percent: f64,
+    mem_percent: f64,
+    volume: f64,
+    muted: bool,
+    mic_muted: bool,
+    wifi_icon: String,
+    bluetooth_icon: String,
+    bluetooth_available: bool,
+    battery_percent: Option<u8>,
+    battery_charging: bool,
+    weather_temp: Option<String>,
+    weather_icon: String,
+    kb_layout: String,
+    /// True when a fullscreen window is focused: the bar hides itself.
+    fullscreen: bool,
+}
+
+pub struct Bar {
+    state: BarState,
+    config: maple_config::BarConfig,
+    hovered: Option<usize>,
+    /// Clickable workspace rects recorded during draw: (x, y, w, h, ws_id).
+    ws_hits: Vec<(f64, f64, f64, f64, i64)>,
+    /// Clickable launcher button rect recorded during draw.
+    launcher_hit: Option<(f64, f64, f64, f64)>,
+}
+
+/// Sentinel hover index for the launcher button (workspaces use 0..n).
+const LAUNCHER_HIT: usize = 9999;
+
+/// Map a window class to a Material Symbols icon, mirroring end4-pC's
+/// `bar.workspaces.windowIcons` regex table.
+fn class_icon(class: &str) -> &'static str {
+    let c = class.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| c.contains(n));
+    if has(&["vivaldi", "firefox", "chrome", "brave", "chromium", "www"]) {
+        "web"
+    } else if has(&["discord", "telegram", "whatsapp", "zapzap", "signal", "slack"]) {
+        "chat"
+    } else if has(&["steam", "roblox", "mocktail", "gamescope", "lutris", "heroic"]) {
+        "sports_esports"
+    } else if has(&["tilix", "kitty", "alacritty", "wezterm", "konsole", "gnome-terminal", "foot"]) {
+        "terminal"
+    } else if has(&["thunar", "dolphin", "nautilus", "nemo", "pcmanfm"]) {
+        "files"
+    } else if has(&["drift", "kdenlive", "obs", "pitivi", "shotcut"]) {
+        "video_settings"
+    } else if has(&["spotify", "vlc", "mpv", "strawberry", "audacious", "music"]) {
+        "music_note"
+    } else if has(&["sound", "pavucontrol", "pipewire", "volume"]) {
+        "volume_up"
+    } else if has(&["code", "visual", "cursor", "sublime", "jetbrains"]) {
+        "code"
+    } else {
+        "window"
+    }
+}
+
+impl Bar {
+    pub fn new() -> Self {
+        let config = maple_config::Config::load()
+            .map(|c| c.modules.bar)
+            .unwrap_or_default();
+        let mut state = BarState::default();
+        state.clock_hour = "00".into();
+        state.clock_minute = "00".into();
+        state.clock_date = "--/--".into();
+        state.wifi_icon = "wifi_find".into();
+        state.bluetooth_icon = "bluetooth_disabled".into();
+        state.weather_icon = "cloud".into();
+        state.kb_layout = "us".into();
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None }
+    }
+
+    fn status_enabled(&self, id: &str) -> bool {
+        self.config
+            .status_icons
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.enabled)
+            .unwrap_or(true)
+    }
+}
+
+impl Module for Bar {
+    /// The bar width and its exclusive zone follow the theme's vertical bar
+    /// size, so changing the UI scale resizes the surface live.
+    fn surface_size(&self, theme: &Theme) -> Option<(Option<u32>, Option<u32>, i32)> {
+        let width = theme.pxi(theme.sizes.vertical_bar_width as f64);
+        // While a fullscreen window is focused the bar releases its exclusive
+        // zone so the game gets the whole screen and the mouse is not trapped.
+        let zone = if self.state.fullscreen { 0 } else { width as i32 };
+        Some((Some(width), None, zone))
+    }
+
+    /// While a fullscreen window is focused the bar is click-through, so the
+    /// pointer never gets stuck on the left edge during a game.
+    fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
+        if self.state.fullscreen {
+            InputRegion::Empty
+        } else {
+            InputRegion::Full
+        }
+    }
+
+    fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
+        self.state.clock_hour = current_hour();
+        self.state.clock_minute = current_minute();
+        self.state.clock_date = current_date();
+        let _ = theme;
+    }
+
+    fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        let w = size.width as f64;
+        let h = size.height as f64;
+        let cx = w / 2.0;
+
+        // Transparent over the wallpaper (end4-pC: showBackground=false).
+        if self.config.show_background {
+            let bg = if self.config.follow_frame_color {
+                theme.colors.by_name(&self.config.frame_color)
+            } else {
+                theme.colors.layer0
+            };
+            fill_rounded(cr, 0.0, 0.0, w, h, 0.0, bg);
+        }
+
+        let icon_color = theme.colors.on_layer1;
+        let icon_size = theme.fonts.size.larger as f64;
+        let small = theme.fonts.size.small as f64;
+        let smallest = theme.fonts.size.smallest as f64;
+        let divider_color = theme.colors.outline_variant.transparentize(0.5);
+
+        // ============================================================
+        // ZONA 1 — WORKSPACES (arriba)
+        // ============================================================
+        let mut y = theme.px(16.0);
+        let ws_button = theme.px(28.0);
+        let shown = self.config.workspaces.shown.max(1) as usize;
+        let ws_list: Vec<Workspace> = if self.state.workspaces.is_empty() {
+            (1..=shown as i64)
+                .map(|id| Workspace {
+                    id,
+                    name: id.to_string(),
+                    active: id == 1,
+                    windows: 0,
+                    classes: Vec::new(),
+                })
+                .collect()
+        } else {
+            self.state.workspaces.clone()
+        };
+
+        self.ws_hits.clear();
+        for ws in ws_list.iter().take(shown) {
+            let active = ws.active || ws.id == self.state.active_workspace;
+            let cy = y + ws_button / 2.0;
+            let pill = theme.px(22.0);
+
+            // Every workspace is clickable, including empty ones, so the user
+            // can switch to a fresh workspace from the bar.
+            self.ws_hits.push((0.0, y, w, ws_button, ws.id));
+
+            if active {
+                // Active workspace: primary pill.
+                fill_rounded(
+                    cr,
+                    cx - pill / 2.0,
+                    cy - pill / 2.0,
+                    pill,
+                    pill,
+                    theme.rounding.full as f64,
+                    theme.colors.primary,
+                );
+            } else if !ws.classes.is_empty() {
+                // Occupied but inactive: subtle container behind the icon.
+                fill_rounded(
+                    cr,
+                    cx - pill / 2.0,
+                    cy - pill / 2.0,
+                    pill,
+                    pill,
+                    theme.rounding.full as f64,
+                    theme.colors.secondary_container,
+                );
+            }
+
+            // Content: app icon when the workspace has windows (end4-pC
+            // `showWindows`), otherwise the workspace number.
+            let fg = if active {
+                theme.colors.on_primary
+            } else if !ws.classes.is_empty() {
+                theme.colors.on_secondary_container
+            } else {
+                theme.colors.on_layer1_inactive
+            };
+
+            if !ws.classes.is_empty() {
+                // Show up to two app icons side by side (end4-pC shows one;
+                // two reads better when a workspace holds a couple of apps).
+                let max_icons = self.config.workspaces.max_window_icons.clamp(1, 2) as usize;
+                let icons: Vec<&str> = ws
+                    .classes
+                    .iter()
+                    .rev()
+                    .take(max_icons)
+                    .map(|c| class_icon(c))
+                    .collect();
+                if icons.len() == 1 {
+                    draw_icon(cr, theme, icons[0], theme.px(15.0), fg, 1.0, cx, cy);
+                } else {
+                    let size = theme.px(11.0);
+                    let gap = theme.px(2.0);
+                    let total = size * 2.0 + gap;
+                    let start = cx - total / 2.0 + size / 2.0;
+                    for (i, icon) in icons.iter().enumerate() {
+                        draw_icon(
+                            cr,
+                            theme,
+                            icon,
+                            size,
+                            fg,
+                            1.0,
+                            start + i as f64 * (size + gap),
+                            cy,
+                        );
+                    }
+                }
+            } else {
+                let label = ws.id.to_string();
+                let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
+                draw_text(
+                    cr,
+                    &label,
+                    &theme.fonts.family.numbers,
+                    small,
+                    pango::Weight::Bold,
+                    fg,
+                    1.0,
+                    cx - tw / 2.0,
+                    cy - th / 2.0,
+                    None,
+                    false,
+                );
+            }
+            y += ws_button;
+        }
+
+        // ============================================================
+        // DIVISOR 1
+        // ============================================================
+        y += theme.px(6.0);
+        if self.config.show_dividers {
+            let dw = theme.px(20.0);
+            fill_rounded(cr, cx - dw / 2.0, y, dw, theme.px(1.5), theme.px(0.75), divider_color);
+            y += theme.px(10.0);
+        }
+
+        // ============================================================
+        // ZONA 2 — RECURSOS (CPU / RAM)
+        // ============================================================
+        let ring = theme.px(22.0);
+        if self.config.resources.always_show_cpu {
+            let ring_cy = y + ring / 2.0;
+            let cpu_warn = self.state.cpu_percent * 100.0 >= self.config.resources.cpu_warning_threshold as f64;
+            let cpu_color = if cpu_warn { theme.colors.error } else { theme.colors.on_secondary_container };
+            if self.config.resources.style == "outline" {
+                paint_circular_outline(
+                    cr,
+                    cx,
+                    ring_cy,
+                    ring / 2.0,
+                    theme.rounding.unsharpen as f64,
+                    self.state.cpu_percent,
+                    theme.colors.layer2,
+                    cpu_color,
+                );
+            } else {
+                paint_circular_progress(
+                    cr,
+                    cx,
+                    ring_cy,
+                    ring / 2.0,
+                    theme.rounding.unsharpen as f64,
+                    self.state.cpu_percent,
+                    theme.colors.layer2,
+                    cpu_color,
+                );
+            }
+            draw_icon(cr, theme, "planner_review", theme.px(14.0), theme.colors.on_secondary_container, 1.0, cx, ring_cy);
+            y += ring + theme.px(8.0);
+        }
+
+        if self.config.resources.always_show_ram {
+            let mem_cy = y + ring / 2.0;
+            let mem_warn = self.state.mem_percent * 100.0 >= self.config.resources.memory_warning_threshold as f64;
+            let mem_color = if mem_warn { theme.colors.error } else { theme.colors.on_secondary_container };
+            paint_circular_progress(
+                cr,
+                cx,
+                mem_cy,
+                ring / 2.0,
+                theme.rounding.unsharpen as f64,
+                self.state.mem_percent,
+                theme.colors.layer2,
+                mem_color,
+            );
+            draw_icon(cr, theme, "memory", theme.px(14.0), theme.colors.on_secondary_container, 1.0, cx, mem_cy);
+        }
+
+        // ============================================================
+        // ZONA 3 — RELOJ (centrado verticalmente)
+        // ============================================================
+        let time_size = theme.fonts.size.large as f64;
+        let clock_block_h = time_size * 2.0 + theme.px(18.0);
+        let mut cy = (h - clock_block_h) / 2.0;
+
+        let (hw, hh) = measure_text(&self.state.clock_hour, &theme.fonts.family.numbers, time_size, pango::Weight::Normal);
+        draw_text(
+            cr,
+            &self.state.clock_hour,
+            &theme.fonts.family.numbers,
+            time_size,
+            pango::Weight::Normal,
+            icon_color,
+            1.0,
+            cx - hw / 2.0,
+            cy,
+            None,
+            false,
+        );
+        cy += hh - 4.0;
+        let (mw, mh) = measure_text(&self.state.clock_minute, &theme.fonts.family.numbers, time_size, pango::Weight::Normal);
+        draw_text(
+            cr,
+            &self.state.clock_minute,
+            &theme.fonts.family.numbers,
+            time_size,
+            pango::Weight::Normal,
+            icon_color,
+            1.0,
+            cx - mw / 2.0,
+            cy,
+            None,
+            false,
+        );
+        cy += mh + 2.0;
+        if self.config.clock.show_date {
+            let (dw, dh) = measure_text(&self.state.clock_date, &theme.fonts.family.numbers, smallest, pango::Weight::Normal);
+            draw_text(
+                cr,
+                &self.state.clock_date,
+                &theme.fonts.family.numbers,
+                smallest,
+                pango::Weight::Normal,
+                icon_color,
+                0.75,
+                cx - dw / 2.0,
+                cy,
+                None,
+                false,
+            );
+            let _ = dh;
+        }
+
+        // Launcher button: opens maple-launcher through its Unix socket.
+        let launcher_cy = cy + theme.px(26.0);
+        let launcher_hovered = self.hovered == Some(LAUNCHER_HIT);
+        if launcher_hovered {
+            let r = theme.px(15.0);
+            fill_rounded(
+                cr,
+                cx - r,
+                launcher_cy - r,
+                r * 2.0,
+                r * 2.0,
+                r,
+                theme.colors.primary_container,
+            );
+        }
+        draw_icon(
+            cr,
+            theme,
+            "apps",
+            icon_size,
+            if launcher_hovered { theme.colors.on_primary_container } else { icon_color },
+            1.0,
+            cx,
+            launcher_cy,
+        );
+        self.launcher_hit = Some((0.0, launcher_cy - theme.px(16.0), w, theme.px(32.0)));
+
+        // ============================================================
+        // ZONA 4 — ESTADO (abajo, agrupado)
+        // ============================================================
+        // Build the list of status icons that are enabled, then lay them out
+        // bottom-up so the power button always sits at the very bottom.
+        let mut status_icons: Vec<(&str, String, maple_theme::Rgba)> = Vec::new();
+        if self.status_enabled("audio") {
+            let icon = if self.state.muted { "volume_off" } else { "volume_up" };
+            status_icons.push((icon, String::new(), icon_color));
+        }
+        if self.status_enabled("microphone") && self.state.mic_muted {
+            status_icons.push(("mic_off", String::new(), icon_color));
+        }
+        if self.status_enabled("network") {
+            status_icons.push((self.state.wifi_icon.as_str(), String::new(), icon_color));
+        }
+        if self.status_enabled("bluetooth") && self.state.bluetooth_available {
+            status_icons.push((self.state.bluetooth_icon.as_str(), String::new(), icon_color));
+        }
+        if self.status_enabled("battery") {
+            if let Some(bat) = self.state.battery_percent {
+                let color = if self.state.battery_charging {
+                    theme.colors.success
+                } else if bat <= 15 {
+                    theme.colors.error
+                } else {
+                    icon_color
+                };
+                status_icons.push(("battery_full", String::new(), color));
+            }
+        }
+
+        // Power button at the very bottom.
+        let mut by = h - theme.px(16.0);
+        by -= theme.px(22.0);
+        draw_icon(cr, theme, "power_settings_new", theme.px(18.0), theme.colors.on_layer0, 1.0, cx, by + 11.0);
+        by -= theme.px(8.0);
+
+        // Divider above the power button.
+        if self.config.show_dividers {
+            let dw = theme.px(20.0);
+            fill_rounded(cr, cx - dw / 2.0, by, dw, theme.px(1.5), theme.px(0.75), divider_color);
+            by -= theme.px(10.0);
+        }
+
+        // Status icons stacked bottom-up.
+        for (icon, _label, color) in status_icons.iter().rev() {
+            by -= theme.px(24.0);
+            draw_icon(cr, theme, icon, icon_size, *color, 1.0, cx, by + theme.px(12.0));
+        }
+
+        // Divider above the status group.
+        if self.config.show_dividers && !status_icons.is_empty() {
+            by -= theme.px(8.0);
+            let dw = theme.px(20.0);
+            fill_rounded(cr, cx - dw / 2.0, by, dw, theme.px(1.5), theme.px(0.75), divider_color);
+        }
+
+        // Keyboard layout indicator (small text, above the status group).
+        if self.status_enabled("kbLayout") {
+            by -= theme.px(20.0);
+            let (kw, kh) = measure_text(&self.state.kb_layout, &theme.fonts.family.main, smallest, pango::Weight::Medium);
+            draw_text(
+                cr,
+                &self.state.kb_layout,
+                &theme.fonts.family.main,
+                smallest,
+                pango::Weight::Medium,
+                icon_color,
+                0.7,
+                cx - kw / 2.0,
+                by + theme.px(10.0) - kh / 2.0,
+                None,
+                false,
+            );
+        }
+    }
+
+    fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
+        match ev {
+            ModuleEvent::Tick => {
+                self.state.clock_hour = current_hour();
+                self.state.clock_minute = current_minute();
+                self.state.clock_date = current_date();
+                Flow::Redraw
+            }
+            ModuleEvent::Bus(msg) => match msg.topic.as_str() {
+                "hyprland.workspaces" => {
+                    if let Some(arr) = msg.payload.as_array() {
+                        self.state.workspaces = arr
+                            .iter()
+                            .map(|v| {
+                                let id = v["id"].as_i64().unwrap_or(0);
+                                // Preserve the window classes already known
+                                // for this workspace (they arrive on a
+                                // separate `hyprland.clients` topic).
+                                let classes = self
+                                    .state
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w.id == id)
+                                    .map(|w| w.classes.clone())
+                                    .unwrap_or_default();
+                                Workspace {
+                                    id,
+                                    name: v["name"].as_str().unwrap_or("").to_string(),
+                                    active: id == self.state.active_workspace,
+                                    windows: classes.len() as u8,
+                                    classes,
+                                }
+                            })
+                            .collect();
+                    }
+                    Flow::Redraw
+                }
+                "hyprland.activeworkspace" => {
+                    // Authoritative active workspace: works even when the
+                    // workspace has no windows (activewindow reports 0 then).
+                    if let Some(ws) = msg.payload["id"].as_i64() {
+                        if ws != self.state.active_workspace {
+                            self.state.active_workspace = ws;
+                            for w in self.state.workspaces.iter_mut() {
+                                w.active = w.id == ws;
+                            }
+                        }
+                    }
+                    Flow::Redraw
+                }
+                "hyprland.activewindow" => {
+                    if let Some(ws) = msg.payload["workspace"]["id"].as_i64() {
+                        if ws > 0 {
+                            self.state.active_workspace = ws;
+                        }
+                    }
+                    Flow::Redraw
+                }
+                "resources.state" => {
+                    self.state.cpu_percent = msg.payload["cpu_percent"].as_f64().unwrap_or(0.0) / 100.0;
+                    self.state.mem_percent = msg.payload["mem_percent"].as_f64().unwrap_or(0.0) / 100.0;
+                    Flow::Redraw
+                }
+                "audio.state" => {
+                    self.state.volume = msg.payload["volume"].as_f64().unwrap_or(0.0);
+                    self.state.muted = msg.payload["muted"].as_bool().unwrap_or(false);
+                    self.state.mic_muted = msg.payload["mic_muted"].as_bool().unwrap_or(false);
+                    Flow::Redraw
+                }
+                "network.state" => {
+                    self.state.wifi_icon = msg.payload["icon"].as_str().unwrap_or("wifi_find").to_string();
+                    Flow::Redraw
+                }
+                "bluetooth.state" => {
+                    self.state.bluetooth_available = msg.payload["available"].as_bool().unwrap_or(false);
+                    self.state.bluetooth_icon = msg
+                        .payload["icon"]
+                        .as_str()
+                        .unwrap_or("bluetooth_disabled")
+                        .to_string();
+                    Flow::Redraw
+                }
+                "battery.state" => {
+                    self.state.battery_percent = msg.payload["percent"].as_u64().map(|v| v as u8);
+                    self.state.battery_charging = msg.payload["charging"].as_bool().unwrap_or(false);
+                    Flow::Redraw
+                }
+                "weather.state" => {
+                    self.state.weather_temp = msg.payload["temp"].as_str().map(String::from);
+                    self.state.weather_icon = msg.payload["icon"].as_str().unwrap_or("cloud").to_string();
+                    Flow::Redraw
+                }
+                "hyprland.kblayout" => {
+                    self.state.kb_layout = msg.payload["layout"].as_str().unwrap_or("us").to_string();
+                    Flow::Redraw
+                }
+                "hyprland.clients" => {
+                    // Rebuild the per-workspace window class lists so each
+                    // workspace can render its app icon.
+                    if let Some(arr) = msg.payload.as_array() {
+                        let mut by_ws: std::collections::HashMap<i64, Vec<String>> =
+                            std::collections::HashMap::new();
+                        for c in arr {
+                            let ws = c["workspace"].as_i64().unwrap_or(0);
+                            let class = c["class"].as_str().unwrap_or("").to_string();
+                            if !class.is_empty() {
+                                by_ws.entry(ws).or_default().push(class);
+                            }
+                        }
+                        for ws in self.state.workspaces.iter_mut() {
+                            ws.classes = by_ws.get(&ws.id).cloned().unwrap_or_default();
+                            ws.windows = ws.classes.len() as u8;
+                        }
+                    }
+                    Flow::Redraw
+                }
+                "hyprland.fullscreen" => {
+                    let active = msg.payload["active"].as_bool().unwrap_or(false);
+                    if active != self.state.fullscreen {
+                        self.state.fullscreen = active;
+                        // The exclusive zone changes, so the runtime must
+                        // re-apply the surface geometry.
+                        return Flow::Redraw;
+                    }
+                    Flow::Idle
+                }
+                _ => Flow::Idle,
+            },
+            ModuleEvent::PointerPress(1, x, y) => {
+                // Launcher button: talk to maple-launcher over its socket.
+                if let Some((hx, hy, hw, hh)) = self.launcher_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        toggle_launcher();
+                        return Flow::Redraw;
+                    }
+                }
+                // Clicking a workspace row switches to it, even when empty.
+                if let Some((_, _, _, _, ws_id)) = self
+                    .ws_hits
+                    .iter()
+                    .find(|(hx, hy, hw, hh, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
+                    .copied()
+                {
+                    // This Hyprland runs a Lua config, so the legacy
+                    // `dispatch workspace N` syntax fails to parse. The Lua
+                    // form `hl.dsp.focus({workspace=N})` is the one that works.
+                    let _ = std::process::Command::new("hyprctl")
+                        .args([
+                            "dispatch",
+                            &format!("hl.dsp.focus({{workspace={ws_id}}})"),
+                        ])
+                        .output();
+                    return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::PointerMove(x, y) => {
+                if let Some((hx, hy, hw, hh)) = self.launcher_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        if self.hovered != Some(LAUNCHER_HIT) {
+                            self.hovered = Some(LAUNCHER_HIT);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
+                let idx = Some((y / 28.0) as usize);
+                if idx != self.hovered {
+                    self.hovered = idx;
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
+                }
+            }
+            ModuleEvent::PointerLeave => {
+                if self.hovered.is_some() {
+                    self.hovered = None;
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
+                }
+            }
+            ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
+            _ => Flow::Idle,
+        }
+    }
+}
+
+/// Toggle maple-launcher through its Unix socket, falling back to spawning it.
+fn toggle_launcher() {
+    let sock = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("maple-launcher.sock"));
+    if let Some(sock) = sock {
+        if sock.exists() {
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                use std::io::Write;
+                let _ = stream.write_all(b"toggle\n");
+                return;
+            }
+        }
+    }
+    let _ = std::process::Command::new("maple-launcher").arg("toggle").spawn();
+}
+
+fn current_hour() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{:02}", (secs / 3600) % 24)
+}
+
+fn current_minute() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{:02}", (secs / 60) % 60)
+}
+
+/// Short date as `DD/MM`.
+fn current_date() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = secs / 86400;
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let _ = y;
+    format!("{d:02}/{m:02}")
+}

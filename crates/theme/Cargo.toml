@@ -1,0 +1,10 @@
+[package]
+name = "maple-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Centralized personalization tokens for maple-shell (M3 colors, transparency, rounding, sizes, fonts, animation)"
+
+[dependencies]
+serde = { workspace = true }
+anyhow = { workspace = true }

@@ -1,0 +1,17 @@
+[Unit]
+Description=maple-shell — native Rust shell for Hyprland
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/maple/.local/bin/maple-shell run
+Restart=always
+RestartSec=2
+# The supervisor owns the IPC bus and spawns one process per module.
+# KillMode=control-group ensures every module dies with the supervisor.
+KillMode=control-group
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

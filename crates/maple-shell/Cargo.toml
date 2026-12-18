@@ -1,0 +1,23 @@
+[package]
+name = "maple-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Supervisor and CLI for maple-shell: spawns modules, runs the IPC bus, handles updates"
+
+[[bin]]
+name = "maple-shell"
+path = "src/main.rs"
+
+[dependencies]
+maple-core = { path = "../core" }
+maple-theme = { path = "../theme" }
+maple-config = { path = "../config" }
+maple-ipc = { path = "../ipc" }
+maple-updater = { path = "../updater" }
+maple-providers = { path = "../providers" }
+maple-modules = { path = "../modules" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "maple-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Config loader, personalization section and end4-pC/caelestia importer for maple-shell"
+
+[dependencies]
+maple-theme = { path = "../theme" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

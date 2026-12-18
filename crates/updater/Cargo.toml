@@ -1,0 +1,13 @@
+[package]
+name = "maple-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Modular updater: GitHub release manifest, per-component sha256 verification and atomic swap"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+ureq = { workspace = true }
+anyhow = { workspace = true }

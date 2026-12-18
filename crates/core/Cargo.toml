@@ -1,0 +1,19 @@
+[package]
+name = "maple-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wayland layer-shell + wl_shm + cairo/pango runtime for maple-shell modules"
+
+[dependencies]
+maple-theme = { path = "../theme" }
+maple-ipc = { path = "../ipc" }
+maple-config = { path = "../config" }
+anyhow = { workspace = true }
+libc = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-client = { workspace = true }
+calloop = { workspace = true }
+calloop-wayland-source = { workspace = true }
+pangocairo = { workspace = true }
+cairo-rs = { workspace = true }

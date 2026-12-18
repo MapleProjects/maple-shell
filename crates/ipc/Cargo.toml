@@ -1,0 +1,11 @@
+[package]
+name = "maple-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unix socket pub/sub event bus for maple-shell modules"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

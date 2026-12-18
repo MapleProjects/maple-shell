@@ -1,0 +1,21 @@
+[package]
+name = "maple-modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI modules for maple-shell; every module paints with the shared personalization theme"
+
+[dependencies]
+maple-core = { path = "../core" }
+maple-theme = { path = "../theme" }
+maple-config = { path = "../config" }
+maple-ipc = { path = "../ipc" }
+maple-providers = { path = "../providers" }
+anyhow = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+pangocairo = { workspace = true }
+cairo-rs = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-client = { workspace = true }
