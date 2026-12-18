@@ -75,6 +75,8 @@ pub struct Sidebar {
     hovered: Option<usize>,
     /// Rects of the quick toggles recorded during draw.
     toggle_rects: Vec<(f64, f64, f64, f64)>,
+    /// Slide-in progress 0..1.
+    anim: f32,
     /// Pomodoro timer state.
     pomodoro_running: bool,
     pomodoro_left: u32,
@@ -122,6 +124,7 @@ impl Sidebar {
             notifications: load_notifications(),
             hovered: None,
             toggle_rects: Vec::new(),
+            anim: 1.0,
             pomodoro_running: false,
             pomodoro_left: 25 * 60,
         }
@@ -148,6 +151,12 @@ impl Module for Sidebar {
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         self.hits.clear();
+        // Slide-in from the right edge while the animation runs.
+        if self.anim < 1.0 {
+            let eased = maple_theme::Animation::ease_out(self.anim);
+            let offset = (1.0 - eased as f64) * size.width as f64;
+            cr.translate(offset, 0.0);
+        }
         self.toggle_rects.clear();
         let w = size.width as f64;
         let h = size.height as f64;
@@ -540,6 +549,10 @@ impl Module for Sidebar {
                     return Flow::Exit;
                 }
                 Flow::Idle
+            }
+            ModuleEvent::AnimTick(t) => {
+                self.anim = t;
+                Flow::Redraw
             }
             ModuleEvent::Tick => {
                 if self.pomodoro_running && self.pomodoro_left > 0 {

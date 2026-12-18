@@ -228,14 +228,49 @@ impl Default for DockConfig {
 #[serde(default)]
 pub struct NotificationsConfig {
     pub enabled: bool,
+    /// Default timeout when the notification does not specify one.
     pub timeout_ms: u32,
     pub max_visible: u8,
     pub do_not_disturb: bool,
+    /// Where the popup stack appears: top_left, top_center, top_right,
+    /// bottom_left, bottom_center, bottom_right.
+    pub position: String,
+    /// Minimum time a notification stays on screen, regardless of its own
+    /// expire_timeout. Prevents losing messages from chat apps.
+    pub min_timeout_ms: u32,
+    /// Higher floor for Discord specifically (it fires many short-lived ones).
+    pub discord_min_timeout_ms: u32,
+    /// Collapse notifications from the same app into one bubble with a counter.
+    pub group_by_app: bool,
+    /// Show the app icon on the left of the bubble.
+    pub show_app_icon: bool,
+    /// Show the action buttons (Close, app actions, copy) when expanded.
+    pub show_actions: bool,
+    /// Allow dragging a bubble sideways to dismiss it.
+    pub drag_to_dismiss: bool,
+    /// Dismiss with the middle mouse button.
+    pub middle_click_dismiss: bool,
+    /// Tint the bubble background by urgency (critical = error container).
+    pub urgency_background: bool,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        NotificationsConfig { enabled: true, timeout_ms: 5000, max_visible: 4, do_not_disturb: false }
+        NotificationsConfig {
+            enabled: true,
+            timeout_ms: 7000,
+            max_visible: 4,
+            do_not_disturb: false,
+            position: "top_right".into(),
+            min_timeout_ms: 12000,
+            discord_min_timeout_ms: 25000,
+            group_by_app: true,
+            show_app_icon: true,
+            show_actions: true,
+            drag_to_dismiss: true,
+            middle_click_dismiss: true,
+            urgency_background: true,
+        }
     }
 }
 

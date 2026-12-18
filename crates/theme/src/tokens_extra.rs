@@ -293,6 +293,10 @@ pub struct Animation {
     pub sidebar_slide_exit_duration: u32,
     /// Global multiplier applied to every duration (0.0 disables animations).
     pub speed: f32,
+    /// Android-style duration scales (already multiplied by `speed`).
+    pub short_ms: u32,
+    pub medium_ms: u32,
+    pub long_ms: u32,
     pub curves: AnimationCurves,
 }
 
@@ -311,6 +315,9 @@ impl Default for Animation {
             sidebar_slide_enter_duration: 300,
             sidebar_slide_exit_duration: 250,
             speed: 1.0,
+            short_ms: 150,
+            medium_ms: 300,
+            long_ms: 500,
             curves: AnimationCurves::default(),
         }
     }
@@ -332,7 +339,26 @@ impl Animation {
         a.menu_decel_duration = s(self.menu_decel_duration);
         a.sidebar_slide_enter_duration = s(self.sidebar_slide_enter_duration);
         a.sidebar_slide_exit_duration = s(self.sidebar_slide_exit_duration);
+        a.short_ms = s(self.short_ms);
+        a.medium_ms = s(self.medium_ms);
+        a.long_ms = s(self.long_ms);
         a
+    }
+
+    /// Ease-out cubic for a 0..1 progress value.
+    pub fn ease_out(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Ease-in-out cubic.
+    pub fn ease_in_out(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        }
     }
 }
 

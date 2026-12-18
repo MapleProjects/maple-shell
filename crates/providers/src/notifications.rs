@@ -20,6 +20,14 @@ pub struct Notification {
     pub summary: String,
     pub body: String,
     pub urgency: u8,
+    /// App icon name or path.
+    pub app_icon: String,
+    /// Action pairs: [identifier, label, identifier, label, ...].
+    pub actions: Vec<(String, String)>,
+    /// The notification's own timeout in ms (-1 = server default).
+    pub expire_timeout: i32,
+    /// Transient notifications vanish immediately (e.g. volume OSD).
+    pub transient: bool,
 }
 
 /// Shared state of the notification server.
@@ -52,17 +60,32 @@ impl NotificationsServer {
         &self,
         app_name: String,
         replaces_id: u32,
-        _app_icon: String,
+        app_icon: String,
         summary: String,
         body: String,
-        _actions: Vec<String>,
+        actions: Vec<String>,
         hints: HashMap<String, zbus::zvariant::OwnedVariant>,
-        _expire_timeout: i32,
+        expire_timeout: i32,
     ) -> u32 {
         let urgency = hints
             .get("urgency")
             .and_then(|v| u8::try_from(v.clone()).ok())
             .unwrap_or(1);
+        let transient = hints
+            .get("transient")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        // Actions arrive as a flat [id, label, id, label, ...] list.
+        let action_pairs: Vec<(String, String)> = actions
+            .chunks(2)
+            .filter_map(|c| {
+                if c.len() == 2 {
+                    Some((c[0].clone(), c[1].clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         let mut state = self.state.lock().unwrap();
         let id = if replaces_id != 0 && state.items.contains_key(&replaces_id) {
@@ -77,6 +100,10 @@ impl NotificationsServer {
             summary: summary.clone(),
             body: body.clone(),
             urgency,
+            app_icon: app_icon.clone(),
+            actions: action_pairs.clone(),
+            expire_timeout,
+            transient,
         };
         state.items.insert(id, n);
 
@@ -89,6 +116,13 @@ impl NotificationsServer {
                 "summary": summary,
                 "body": body,
                 "urgency": urgency,
+                "icon": app_icon,
+                "actions": action_pairs
+                    .iter()
+                    .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+                    .collect::<Vec<_>>(),
+                "expire_timeout": expire_timeout,
+                "transient": transient,
             }),
         );
         id

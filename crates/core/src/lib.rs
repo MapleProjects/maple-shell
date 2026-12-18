@@ -131,6 +131,8 @@ pub enum ModuleEvent {
     ThemeChanged(Theme),
     /// Periodic tick for animations/clock.
     Tick,
+    /// Animation progress 0..1 for the surface fade-in.
+    AnimTick(f32),
 }
 
 /// Which part of the surface accepts pointer input. Anything outside the
@@ -224,6 +226,11 @@ pub struct LayerApp {
     surface: Option<ActiveSurface>,
     needs_redraw: bool,
     exit: bool,
+    /// Fade-in progress 0..1 for the surface, driven by the theme's medium
+    /// duration. Modules read it via `ModuleEvent::AnimTick`.
+    anim_progress: f32,
+    /// When the surface appeared, to compute the fade progress.
+    shown_at: Option<std::time::Instant>,
 }
 
 impl LayerApp {
@@ -288,6 +295,20 @@ impl LayerApp {
             let timer = Timer::from_duration(interval);
             loop_handle
                 .insert_source(timer, move |_, _, app: &mut LayerApp| {
+                    // Advance the fade-in animation while it is running.
+                    if let Some(t0) = app.shown_at {
+                        let dur = app.theme.animation.medium_ms.max(1) as f32 / 1000.0;
+                        let t = t0.elapsed().as_secs_f32() / dur;
+                        if t < 1.0 {
+                            app.anim_progress = t;
+                            let flow = app.module.event(ModuleEvent::AnimTick(t), &app.theme);
+                            app.apply_flow(flow);
+                        } else if app.anim_progress < 1.0 {
+                            app.anim_progress = 1.0;
+                            let flow = app.module.event(ModuleEvent::AnimTick(1.0), &app.theme);
+                            app.apply_flow(flow);
+                        }
+                    }
                     let flow = app.module.event(ModuleEvent::Tick, &app.theme);
                     app.apply_flow(flow);
                     TimeoutAction::ToDuration(interval)
@@ -314,6 +335,8 @@ impl LayerApp {
             surface: None,
             needs_redraw: false,
             exit: false,
+            anim_progress: 0.0,
+            shown_at: None,
         };
         app.create_surface();
 
@@ -573,6 +596,10 @@ impl LayerShellHandler for LayerApp {
             .map(|s| SurfaceSize { width: s.width, height: s.height, scale: s.scale })
             .unwrap_or_default();
         self.module.init(&self.theme, size);
+        if self.shown_at.is_none() {
+            self.shown_at = Some(std::time::Instant::now());
+            self.anim_progress = 0.0;
+        }
         let flow = self.module.event(ModuleEvent::Configure(size), &self.theme);
         self.apply_flow(flow);
         self.draw();

@@ -147,11 +147,21 @@ impl Default for FontsConfig {
 pub struct AnimationConfig {
     pub speed: f32,
     pub enabled: bool,
+    /// Android-style duration scales: short, medium and long transitions.
+    pub short_ms: u32,
+    pub medium_ms: u32,
+    pub long_ms: u32,
 }
 
 impl Default for AnimationConfig {
     fn default() -> Self {
-        AnimationConfig { speed: 1.0, enabled: true }
+        AnimationConfig {
+            speed: 1.0,
+            enabled: true,
+            short_ms: 150,
+            medium_ms: 300,
+            long_ms: 500,
+        }
     }
 }
 

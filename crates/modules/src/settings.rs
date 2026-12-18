@@ -43,6 +43,7 @@ enum Page {
     // --- Apariencia ---
     Personalization,
     Accents,
+    Animations,
     Wallpaper,
     // --- Interfaz ---
     Bar,
@@ -53,15 +54,17 @@ enum Page {
     Network,
     // --- Avanzado ---
     Hyprland,
-    Updates,
     About,
+    // --- Actualizaciones (categoría principal propia) ---
+    Updates,
 }
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 11] = [
+    const ALL: [Page; 12] = [
         Page::Personalization,
         Page::Accents,
+        Page::Animations,
         Page::Wallpaper,
         Page::Bar,
         Page::Panels,
@@ -69,14 +72,15 @@ impl Page {
         Page::Power,
         Page::Network,
         Page::Hyprland,
-        Page::Updates,
         Page::About,
+        Page::Updates,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Page::Personalization => "Personalización",
             Page::Accents => "Colores de acento",
+            Page::Animations => "Animaciones",
             Page::Wallpaper => "Fondo de pantalla",
             Page::Bar => "Barra",
             Page::Panels => "Paneles",
@@ -93,6 +97,7 @@ impl Page {
         match self {
             Page::Personalization => "tune",
             Page::Accents => "palette",
+            Page::Animations => "animation",
             Page::Wallpaper => "image",
             Page::Bar => "toast",
             Page::Panels => "dashboard",
@@ -109,6 +114,7 @@ impl Page {
         match self {
             Page::Personalization => "Escala, transparencia y tipografía de la interfaz",
             Page::Accents => "Color de acento global o por componente",
+            Page::Animations => "Duración y suavizado de las transiciones",
             Page::Wallpaper => "Fondo de pantalla y comportamiento del escritorio",
             Page::Bar => "Contenido y disposición de la barra",
             Page::Panels => "Sidebar, dock, OSD y controles de medios",
@@ -124,10 +130,13 @@ impl Page {
     /// The category this page belongs to (Android-style grouping).
     fn category(self) -> Category {
         match self {
-            Page::Personalization | Page::Accents | Page::Wallpaper => Category::Appearance,
+            Page::Personalization | Page::Accents | Page::Animations | Page::Wallpaper => {
+                Category::Appearance
+            }
             Page::Bar | Page::Panels => Category::Interface,
             Page::Notifications | Page::Power | Page::Network => Category::System,
-            Page::Hyprland | Page::Updates | Page::About => Category::Advanced,
+            Page::Hyprland | Page::About => Category::Advanced,
+            Page::Updates => Category::Updates,
         }
     }
 }
@@ -139,14 +148,16 @@ enum Category {
     Interface,
     System,
     Advanced,
+    Updates,
 }
 
 impl Category {
-    const ALL: [Category; 4] = [
+    const ALL: [Category; 5] = [
         Category::Appearance,
         Category::Interface,
         Category::System,
         Category::Advanced,
+        Category::Updates,
     ];
 
     fn label(self) -> &'static str {
@@ -155,6 +166,7 @@ impl Category {
             Category::Interface => "Interfaz",
             Category::System => "Sistema",
             Category::Advanced => "Avanzado",
+            Category::Updates => "Actualizaciones",
         }
     }
 
@@ -164,6 +176,7 @@ impl Category {
             Category::Interface => "dashboard",
             Category::System => "settings",
             Category::Advanced => "build",
+            Category::Updates => "system_update",
         }
     }
 
@@ -177,7 +190,8 @@ impl Category {
             Category::Appearance => "Colores, transparencia, escala y fondo",
             Category::Interface => "Barra, paneles y sus componentes",
             Category::System => "Notificaciones, energía y conexiones",
-            Category::Advanced => "Compositor, actualizaciones e información",
+            Category::Advanced => "Compositor e información del sistema",
+            Category::Updates => "Componentes de maple-shell y paquetes del sistema",
         }
     }
 
@@ -188,6 +202,7 @@ impl Category {
             Category::Interface => "secondary",
             Category::System => "tertiary",
             Category::Advanced => "outline",
+            Category::Updates => "primary",
         }
     }
 }
@@ -224,6 +239,9 @@ enum Action {
     SliderSizes,
     SliderFonts,
     SliderAnimation,
+    SliderAnimShort,
+    SliderAnimMedium,
+    SliderAnimLong,
     SliderComponentScale(String),
     SliderComponentTransparency(String),
     ToggleComponent(String),
@@ -250,8 +268,21 @@ enum Action {
     // Interfaz
     ToggleAnimations,
     // Servicios
+    ToggleWifi,
+    ToggleBluetooth,
     ToggleNotifications,
     ToggleDnd,
+    ToggleNotifGroup,
+    ToggleNotifIcon,
+    ToggleNotifActions,
+    ToggleNotifDrag,
+    ToggleNotifMiddle,
+    ToggleNotifUrgencyBg,
+    SliderNotifTimeout,
+    SliderNotifMinTimeout,
+    SliderNotifDiscordTimeout,
+    SliderNotifMaxVisible,
+    CycleNotifPosition,
     ToggleUpdates,
     // Hyprland
     ReloadHyprland,
@@ -274,6 +305,11 @@ pub struct Settings {
     picker_h: f32,
     picker_s: f32,
     picker_v: f32,
+    /// Action of the element under the pointer, for hover feedback. Storing
+    /// the action (not an index) survives the per-frame rebuild of `hits`.
+    hovered: Option<Action>,
+    /// Preview progress 0..1 for the animation page.
+    anim_preview: f32,
     /// Scroll offset of the content area (pixels).
     scroll: f64,
     /// Max scroll offset allowed, computed while drawing.
@@ -305,6 +341,8 @@ impl Settings {
             theme,
             frozen_ui_scale,
             frozen_font_scale,
+            hovered: None,
+            anim_preview: 0.0,
             scroll: 0.0,
             max_scroll: 0.0,
             content_used: 0.0,
@@ -402,6 +440,15 @@ impl Settings {
             Action::SliderSizes => self.config.personalization.sizes.scale = 0.5 + t * 1.5,
             Action::SliderFonts => self.config.personalization.fonts.scale = 0.5 + t * 1.5,
             Action::SliderAnimation => self.config.personalization.animation.speed = t * 2.0,
+            Action::SliderAnimShort => {
+                self.config.personalization.animation.short_ms = (t * 400.0) as u32;
+            }
+            Action::SliderAnimMedium => {
+                self.config.personalization.animation.medium_ms = (t * 800.0) as u32;
+            }
+            Action::SliderAnimLong => {
+                self.config.personalization.animation.long_ms = (t * 1500.0) as u32;
+            }
             Action::SliderComponentScale(name) => {
                 let entry = self
                     .config
@@ -410,6 +457,18 @@ impl Settings {
                     .entry(name.clone())
                     .or_default();
                 entry.scale = Some(0.5 + t * 1.5);
+            }
+            Action::SliderNotifTimeout => {
+                self.config.modules.notifications.timeout_ms = (t * 30000.0) as u32;
+            }
+            Action::SliderNotifMinTimeout => {
+                self.config.modules.notifications.min_timeout_ms = (t * 60000.0) as u32;
+            }
+            Action::SliderNotifDiscordTimeout => {
+                self.config.modules.notifications.discord_min_timeout_ms = (t * 60000.0) as u32;
+            }
+            Action::SliderNotifMaxVisible => {
+                self.config.modules.notifications.max_visible = ((t * 10.0).round() as u8).max(1);
             }
             Action::SliderComponentTransparency(name) => {
                 let entry = self
@@ -593,6 +652,10 @@ impl Module for Settings {
                     / Category::ALL.len() as f64)
                     .clamp(self.s(56.0), self.s(96.0));
                 for category in Category::ALL {
+                    // Hover: the card under the pointer gets a lighter fill and
+                    // a primary border so the user sees what they are about to
+                    // click.
+                    let hovered = self.hovered == Some(Action::SelectCategory(category));
                     fill_rounded(
                         cr,
                         nav_x,
@@ -600,8 +663,24 @@ impl Module for Settings {
                         nav_w,
                         row_h,
                         theme.rounding.normal as f64,
-                        theme.colors.layer1_base,
+                        if hovered {
+                            theme.colors.layer2_hover
+                        } else {
+                            theme.colors.layer1_base
+                        },
                     );
+                    if hovered {
+                        stroke_rounded(
+                            cr,
+                            nav_x,
+                            nav_y,
+                            nav_w,
+                            row_h,
+                            theme.rounding.normal as f64,
+                            1.5,
+                            theme.colors.primary,
+                        );
+                    }
                     // Coloured icon disc.
                     let disc = self.s(38.0);
                     let tx = nav_x + self.s(14.0);
@@ -916,6 +995,7 @@ impl Module for Settings {
             match self.page {
             Page::Personalization => cy = self.draw_personalization(cr, theme, cx, cy, cw),
             Page::Accents => cy = self.draw_accents(cr, theme, cx, cy, cw),
+            Page::Animations => cy = self.draw_animations(cr, theme, cx, cy, cw),
             Page::Wallpaper => cy = self.draw_wallpaper(cr, theme, cx, cy, cw),
             Page::Bar => cy = self.draw_bar(cr, theme, cx, cy, cw),
             Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
@@ -1156,6 +1236,26 @@ impl Module for Settings {
                                 !self.config.personalization.animation.enabled;
                             self.apply_live();
                         }
+                        Action::ToggleWifi => {
+                            let on = std::process::Command::new("nmcli")
+                                .args(["radio", "wifi"])
+                                .output()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+                                .unwrap_or(false);
+                            let _ = std::process::Command::new("nmcli")
+                                .args(["radio", "wifi", if on { "off" } else { "on" }])
+                                .output();
+                        }
+                        Action::ToggleBluetooth => {
+                            let on = std::process::Command::new("bluetoothctl")
+                                .arg("show")
+                                .output()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).contains("Powered: yes"))
+                                .unwrap_or(false);
+                            let _ = std::process::Command::new("bluetoothctl")
+                                .args(["power", if on { "off" } else { "on" }])
+                                .output();
+                        }
                         Action::ToggleNotifications => {
                             self.config.modules.notifications.enabled =
                                 !self.config.modules.notifications.enabled;
@@ -1164,6 +1264,46 @@ impl Module for Settings {
                         Action::ToggleDnd => {
                             self.config.modules.notifications.do_not_disturb =
                                 !self.config.modules.notifications.do_not_disturb;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifGroup => {
+                            let n = &mut self.config.modules.notifications;
+                            n.group_by_app = !n.group_by_app;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifIcon => {
+                            let n = &mut self.config.modules.notifications;
+                            n.show_app_icon = !n.show_app_icon;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifActions => {
+                            let n = &mut self.config.modules.notifications;
+                            n.show_actions = !n.show_actions;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifDrag => {
+                            let n = &mut self.config.modules.notifications;
+                            n.drag_to_dismiss = !n.drag_to_dismiss;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifMiddle => {
+                            let n = &mut self.config.modules.notifications;
+                            n.middle_click_dismiss = !n.middle_click_dismiss;
+                            self.apply_live();
+                        }
+                        Action::ToggleNotifUrgencyBg => {
+                            let n = &mut self.config.modules.notifications;
+                            n.urgency_background = !n.urgency_background;
+                            self.apply_live();
+                        }
+                        Action::CycleNotifPosition => {
+                            const POS: [&str; 6] = [
+                                "top_right", "top_center", "top_left",
+                                "bottom_right", "bottom_center", "bottom_left",
+                            ];
+                            let n = &mut self.config.modules.notifications;
+                            let idx = POS.iter().position(|p| *p == n.position).unwrap_or(0);
+                            n.position = POS[(idx + 1) % POS.len()].to_string();
                             self.apply_live();
                         }
                         Action::ToggleUpdates => {
@@ -1205,6 +1345,12 @@ impl Module for Settings {
                     }
                     return Flow::Redraw;
                 }
+                // Hover feedback: highlight whatever is under the pointer.
+                let action = self.hit(x, y);
+                if action != self.hovered {
+                    self.hovered = action;
+                    return Flow::Redraw;
+                }
                 Flow::Idle
             }
             ModuleEvent::Scroll(delta) => {
@@ -1212,6 +1358,13 @@ impl Module for Settings {
                 if self.content_used > 0.0 {
                     self.scroll = (self.scroll - delta * 40.0)
                         .clamp(0.0, self.max_scroll.max(0.0));
+                    return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::PointerLeave => {
+                if self.hovered.is_some() {
+                    self.hovered = None;
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1403,6 +1556,78 @@ impl Settings {
         cy
     }
 
+    /// Animaciones: las tres escalas tipo Android (corta, media, larga) más el
+    /// interruptor global y la velocidad.
+    fn draw_animations(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        let a = self.config.personalization.animation.clone();
+
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Animaciones activadas",
+            a.enabled,
+            Action::ToggleAnimation,
+        );
+
+        // Three duration scales, like Android's "Animation duration scale".
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Duración corta",
+            (a.short_ms as f32 / 400.0).clamp(0.0, 1.0),
+            Action::SliderAnimShort,
+        );
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Duración media",
+            (a.medium_ms as f32 / 800.0).clamp(0.0, 1.0),
+            Action::SliderAnimMedium,
+        );
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Duración larga",
+            (a.long_ms as f32 / 1500.0).clamp(0.0, 1.0),
+            Action::SliderAnimLong,
+        );
+
+        // Global speed multiplier.
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Velocidad global",
+            (a.speed / 2.0).clamp(0.0, 1.0),
+            Action::SliderAnimation,
+        );
+
+        // Preview: a small bar that animates with the current medium duration.
+        let info = format!(
+            "corta {} ms · media {} ms · larga {} ms · velocidad {:.2}x",
+            a.short_ms, a.medium_ms, a.long_ms, a.speed
+        );
+        draw_text(
+            cr,
+            &info,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.7,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(28.0);
+
+        // Live preview bar.
+        let bar_w = w;
+        let bar_h = self.s(8.0);
+        fill_rounded(cr, x, cy, bar_w, bar_h, bar_h / 2.0, theme.colors.layer2_base);
+        let t = self.anim_preview.clamp(0.0, 1.0) as f64;
+        fill_rounded(cr, x, cy, bar_w * t, bar_h, bar_h / 2.0, theme.colors.primary);
+        cy += bar_h + self.s(16.0);
+
+        cy
+    }
+
     /// Fondo de pantalla.
     fn draw_wallpaper(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
@@ -1506,37 +1731,50 @@ impl Settings {
     /// Notificaciones.
     fn draw_notifications(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        cy = self.draw_toggle(
+        let n = self.config.modules.notifications.clone();
+
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Notificaciones activadas", n.enabled, Action::ToggleNotifications);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "No molestar", n.do_not_disturb, Action::ToggleDnd);
+
+        // Position: cycles through the six anchors.
+        let pos_label = format!("Posición: {}", n.position);
+        cy = self.draw_toggle(cr, theme, x, cy, w, &pos_label, true, Action::CycleNotifPosition);
+
+        // Timeouts.
+        cy = self.draw_slider(
             cr, theme, x, cy, w,
-            "Notificaciones activadas",
-            self.config.modules.notifications.enabled,
-            Action::ToggleNotifications,
+            "Tiempo en pantalla",
+            (n.timeout_ms as f32 / 30000.0).clamp(0.0, 1.0),
+            Action::SliderNotifTimeout,
         );
-        cy = self.draw_toggle(
+        cy = self.draw_slider(
             cr, theme, x, cy, w,
-            "No molestar",
-            self.config.modules.notifications.do_not_disturb,
-            Action::ToggleDnd,
+            "Tiempo mínimo (chat)",
+            (n.min_timeout_ms as f32 / 60000.0).clamp(0.0, 1.0),
+            Action::SliderNotifMinTimeout,
         );
-        let info = format!(
-            "tiempo en pantalla: {} s · máximo visibles: {}",
-            self.config.modules.notifications.timeout_ms / 1000,
-            self.config.modules.notifications.max_visible
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Tiempo mínimo Discord",
+            (n.discord_min_timeout_ms as f32 / 60000.0).clamp(0.0, 1.0),
+            Action::SliderNotifDiscordTimeout,
         );
-        draw_text(
-            cr,
-            &info,
-            &theme.fonts.family.main,
-            self.fs(theme.fonts.size.small),
-            pango::Weight::Normal,
-            theme.colors.on_layer1,
-            0.7,
-            x,
-            cy,
-            Some(w),
-            true,
+        cy = self.draw_slider(
+            cr, theme, x, cy, w,
+            "Máximo visibles",
+            (n.max_visible as f32 / 10.0).clamp(0.0, 1.0),
+            Action::SliderNotifMaxVisible,
         );
-        cy + self.s(30.0)
+
+        // Behaviour toggles.
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Agrupar por aplicación", n.group_by_app, Action::ToggleNotifGroup);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Mostrar icono de la app", n.show_app_icon, Action::ToggleNotifIcon);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Mostrar acciones", n.show_actions, Action::ToggleNotifActions);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Arrastrar para descartar", n.drag_to_dismiss, Action::ToggleNotifDrag);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Clic central para descartar", n.middle_click_dismiss, Action::ToggleNotifMiddle);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Fondo según urgencia", n.urgency_background, Action::ToggleNotifUrgencyBg);
+
+        cy
     }
 
     /// Energía.
@@ -1569,19 +1807,49 @@ impl Settings {
     /// Red.
     fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        if let Ok(out) = std::process::Command::new("nmcli").args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"]).output() {
+
+        // Real WiFi toggle (nmcli radio wifi).
+        let wifi_on = std::process::Command::new("nmcli")
+            .args(["radio", "wifi"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+            .unwrap_or(false);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", wifi_on, Action::ToggleWifi);
+
+        // Real Bluetooth toggle (bluetoothctl show).
+        let bt_on = std::process::Command::new("bluetoothctl")
+            .arg("show")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Powered: yes"))
+            .unwrap_or(false);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", bt_on, Action::ToggleBluetooth);
+
+        // Active connections.
+        if let Ok(out) = std::process::Command::new("nmcli")
+            .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"])
+            .output()
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let parts: Vec<&str> = line.split(':').collect();
                 if parts.len() < 3 {
                     continue;
                 }
                 let text = format!("{} · {} · {}", parts[0], parts[1], parts[2]);
-                draw_text(cr, &text, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.85, x, cy, Some(w), true);
+                draw_text(
+                    cr,
+                    &text,
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.small),
+                    pango::Weight::Normal,
+                    theme.colors.on_layer1,
+                    0.85,
+                    x,
+                    cy,
+                    Some(w),
+                    true,
+                );
                 cy += self.s(22.0);
             }
-        } else {
-            draw_text(cr, "nmcli no disponible", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
-            cy += self.s(22.0);
         }
         cy + self.s(16.0)
     }
@@ -1671,28 +1939,94 @@ impl Settings {
     fn draw_about(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         draw_text(cr, "maple-shell", &theme.fonts.family.title, self.fs(theme.fonts.size.huge), pango::Weight::Bold, theme.colors.primary, 1.0, x, cy, Some(w), true);
-        cy += self.s(34.0);
-        let lines = [
-            format!("Versión {}", env!("CARGO_PKG_VERSION")),
-            "Shell nativo en Rust para Hyprland".to_string(),
-            "Render por CPU (wl_shm + cairo/pango), sin Qt ni QML".to_string(),
-            "Módulos aislados en procesos independientes".to_string(),
-            "Personalización centralizada en config.json".to_string(),
-        ];
-        for line in lines {
-            draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
-            cy += self.s(22.0);
-        }
-        cy += self.s(10.0);
-        let stats = format!(
-            "{} módulos · {} providers · bus con estado retenido",
-            crate::MODULE_COUNT,
-            maple_providers::PROVIDER_COUNT
+        cy += self.s(30.0);
+        draw_text(
+            cr,
+            &format!("Versión {}", env!("CARGO_PKG_VERSION")),
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.7,
+            x,
+            cy,
+            Some(w),
+            true,
         );
-        draw_text(cr, &stats, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
-        cy + self.s(24.0)
-    }
+        cy += self.s(26.0);
 
+        // Real system information, read live.
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "?".into());
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find(|l| l.starts_with("PRETTY_NAME="))
+                    .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| "Linux".into());
+        let kernel = std::fs::read_to_string("/proc/version")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(2).map(String::from))
+            .unwrap_or_default();
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|f| f as u64)
+            .unwrap_or(0);
+        let user = std::env::var("USER").unwrap_or_default();
+        let hypr = std::process::Command::new("hyprctl")
+            .arg("version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(String::from))
+            .unwrap_or_default();
+
+        let rows: [(&str, &str, String); 7] = [
+            ("person", "Usuario", format!("{user}@{hostname}")),
+            ("computer", "Sistema", distro),
+            ("memory", "Kernel", kernel),
+            ("schedule", "Encendido", format!("{}d {}h", uptime / 86400, (uptime % 86400) / 3600)),
+            ("select_window_2", "Compositor", hypr),
+            ("widgets", "Módulos", format!("{} módulos · {} providers", crate::MODULE_COUNT, maple_providers::PROVIDER_COUNT)),
+            ("memory", "Render", "wl_shm + cairo/pango (sin Qt ni QML)".into()),
+        ];
+        for (icon, label, value) in rows {
+            let row_h = self.s(40.0);
+            fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, theme.colors.layer2_base);
+            draw_icon(cr, theme, icon, self.s(17.0), theme.colors.primary, 0.9, x + self.s(20.0), cy + row_h / 2.0);
+            draw_text(
+                cr,
+                label,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Medium,
+                theme.colors.on_layer2,
+                0.7,
+                x + self.s(38.0),
+                cy + self.s(11.0),
+                Some(w * 0.3),
+                true,
+            );
+            draw_text(
+                cr,
+                &value,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Normal,
+                theme.colors.on_layer2,
+                1.0,
+                x + w * 0.34,
+                cy + self.s(11.0),
+                Some(w * 0.62),
+                true,
+            );
+            cy += row_h + self.s(4.0);
+        }
+        cy + self.s(12.0)
+    }
 
     /// Draw the visual colour picker: SV square, hue strip, hex field and
     /// preset swatches. Recorded rects are used for click/drag handling.
@@ -1826,6 +2160,19 @@ impl Settings {
         value: bool,
         action: Action,
     ) -> f64 {
+        // Hover: a subtle row highlight behind the label and the switch.
+        let hovered = self.hovered.as_ref() == Some(&action);
+        if hovered {
+            fill_rounded(
+                cr,
+                x - self.s(8.0),
+                y - self.s(2.0),
+                w + self.s(16.0),
+                self.s(40.0),
+                theme.rounding.small as f64,
+                theme.colors.layer2_hover,
+            );
+        }
         draw_text(
             cr,
             label,
@@ -1902,8 +2249,9 @@ impl Settings {
             None,
             false,
         );
+        let hovered = self.hovered.as_ref() == Some(&action);
         let track_y = y + self.s(30.0);
-        let track_h = self.s(8.0);
+        let track_h = if hovered { self.s(10.0) } else { self.s(8.0) };
         fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, theme.colors.layer2_base);
         fill_rounded(cr, x, track_y, w * v as f64, track_h, track_h / 2.0, theme.colors.primary);
         let knob = self.s(18.0);
