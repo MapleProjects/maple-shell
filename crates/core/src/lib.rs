@@ -61,6 +61,8 @@ pub struct Spec {
     pub tick: Option<Duration>,
     /// Topic prefixes to subscribe on the IPC bus. Empty = all topics.
     pub bus_topics: Vec<String>,
+    /// Layer-shell margins (top, right, bottom, left) in logical pixels.
+    pub margin: (i32, i32, i32, i32),
 }
 
 impl Spec {
@@ -75,7 +77,14 @@ impl Spec {
             exclusive_zone: 0,
             tick: None,
             bus_topics: Vec::new(),
+            margin: (0, 0, 0, 0),
         }
+    }
+
+    /// Set the layer-shell margins (top, right, bottom, left).
+    pub fn margin(mut self, top: i32, right: i32, bottom: i32, left: i32) -> Self {
+        self.margin = (top, right, bottom, left);
+        self
     }
     pub fn topics(mut self, topics: &[&str]) -> Self {
         self.bus_topics = topics.iter().map(|s| s.to_string()).collect();
@@ -359,6 +368,12 @@ impl LayerApp {
             None,
         );
         layer.set_anchor(self.spec.anchors);
+        layer.set_margin(
+            self.spec.margin.0,
+            self.spec.margin.1,
+            self.spec.margin.2,
+            self.spec.margin.3,
+        );
         layer.set_exclusive_zone(zone);
         layer.set_keyboard_interactivity(self.spec.keyboard);
         // wlr-layer-shell: 0 means "let the compositor decide" for that axis.

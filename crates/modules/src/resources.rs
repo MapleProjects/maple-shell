@@ -9,15 +9,27 @@ use pangocairo::cairo::Context;
 use pangocairo::pango;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 
+/// Width of the bar, so the panel starts right after it.
+fn bar_width() -> i32 {
+    maple_config::Config::load()
+        .map(|c| {
+            let t = c.theme();
+            t.pxi(t.sizes.vertical_bar_width as f64) as i32
+        })
+        .unwrap_or(46)
+}
+
 pub fn spec() -> maple_core::Spec {
     maple_core::Spec::new(
         "maple-resources",
         Layer::Overlay,
         Anchor::TOP | Anchor::LEFT,
     )
-    .size(Some(320), Some(430))
+    .size(Some(330), Some(430))
     .keyboard(KeyboardInteractivity::OnDemand)
     .exclusive_zone(-1)
+    // Sit to the right of the bar instead of underneath it.
+    .margin(0, 0, 0, bar_width())
     .tick(std::time::Duration::from_secs(2))
     .topics(&["resources.", "theme."])
 }
@@ -36,19 +48,11 @@ struct Stats {
 
 pub struct ResourcesPanel {
     stats: Stats,
-    /// Offset of the bar so the panel sits next to it.
-    offset: f64,
 }
 
 impl ResourcesPanel {
     pub fn new() -> Self {
-        let offset = maple_config::Config::load()
-            .map(|c| {
-                let t = c.theme();
-                t.pxi(t.sizes.vertical_bar_width as f64) as f64
-            })
-            .unwrap_or(46.0);
-        ResourcesPanel { stats: Stats::default(), offset }
+        ResourcesPanel { stats: Stats::default() }
     }
 
     /// Top processes by CPU, read from `ps` (cheap enough every 2s).
@@ -87,9 +91,10 @@ impl Module for ResourcesPanel {
         let margin = theme.sizes.hyprland_gaps_out as f64;
         let radius = theme.rounding.large as f64;
 
-        // Panel next to the bar.
-        let px = self.offset + margin;
-        let pw = w - px - margin;
+        // The surface is already positioned to the right of the bar (see
+        // `spec`), so the panel starts a small margin in.
+        let px = margin;
+        let pw = w - margin * 2.0;
         fill_rounded(cr, px, margin, pw, h - margin * 2.0, radius, theme.colors.layer1_base);
         stroke_rounded(cr, px, margin, pw, h - margin * 2.0, radius, 1.0, theme.colors.layer0_border);
 
