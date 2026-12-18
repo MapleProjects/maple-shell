@@ -40,53 +40,140 @@ pub fn pidfile_path() -> std::path::PathBuf {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    // --- Apariencia ---
     Personalization,
-    General,
+    Accents,
+    Wallpaper,
+    // --- Interfaz ---
     Bar,
-    Desktop,
-    Interface,
-    Services,
+    Panels,
+    // --- Sistema ---
+    Notifications,
+    Power,
+    Network,
+    // --- Avanzado ---
     Hyprland,
+    Updates,
     About,
 }
 
 impl Page {
-    const ALL: [Page; 8] = [
+    /// Every page, in the order they appear in the navigation rail.
+    const ALL: [Page; 11] = [
         Page::Personalization,
-        Page::General,
+        Page::Accents,
+        Page::Wallpaper,
         Page::Bar,
-        Page::Desktop,
-        Page::Interface,
-        Page::Services,
+        Page::Panels,
+        Page::Notifications,
+        Page::Power,
+        Page::Network,
         Page::Hyprland,
+        Page::Updates,
         Page::About,
     ];
+
     fn label(self) -> &'static str {
         match self {
             Page::Personalization => "Personalización",
-            Page::General => "General",
+            Page::Accents => "Colores de acento",
+            Page::Wallpaper => "Fondo de pantalla",
             Page::Bar => "Barra",
-            Page::Desktop => "Escritorio",
-            Page::Interface => "Interfaz",
-            Page::Services => "Servicios",
+            Page::Panels => "Paneles",
+            Page::Notifications => "Notificaciones",
+            Page::Power => "Energía",
+            Page::Network => "Red",
             Page::Hyprland => "Hyprland",
+            Page::Updates => "Actualizaciones",
             Page::About => "Acerca de",
         }
     }
+
     fn icon(self) -> &'static str {
         match self {
-            Page::Personalization => "palette",
-            Page::General => "browse",
+            Page::Personalization => "tune",
+            Page::Accents => "palette",
+            Page::Wallpaper => "image",
             Page::Bar => "toast",
-            Page::Desktop => "texture",
-            Page::Interface => "bottom_app_bar",
-            Page::Services => "settings",
+            Page::Panels => "dashboard",
+            Page::Notifications => "notifications",
+            Page::Power => "battery_saver",
+            Page::Network => "wifi",
             Page::Hyprland => "select_window_2",
+            Page::Updates => "system_update",
             Page::About => "info",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Page::Personalization => "Escala, transparencia y tipografía de la interfaz",
+            Page::Accents => "Color de acento global o por componente",
+            Page::Wallpaper => "Fondo de pantalla y comportamiento del escritorio",
+            Page::Bar => "Contenido y disposición de la barra",
+            Page::Panels => "Sidebar, dock, OSD y controles de medios",
+            Page::Notifications => "Avisos, historial y modo No molestar",
+            Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
+            Page::Network => "WiFi, Bluetooth y conexiones",
+            Page::Hyprland => "Compositor: monitores, recarga y versión",
+            Page::Updates => "Componentes de maple-shell y paquetes del sistema",
+            Page::About => "Versión, arquitectura y estado",
+        }
+    }
+
+    /// The category this page belongs to (Android-style grouping).
+    fn category(self) -> Category {
+        match self {
+            Page::Personalization | Page::Accents | Page::Wallpaper => Category::Appearance,
+            Page::Bar | Page::Panels => Category::Interface,
+            Page::Notifications | Page::Power | Page::Network => Category::System,
+            Page::Hyprland | Page::Updates | Page::About => Category::Advanced,
         }
     }
 }
 
+/// Top-level groups shown in the navigation rail, like Android Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Appearance,
+    Interface,
+    System,
+    Advanced,
+}
+
+impl Category {
+    const ALL: [Category; 4] = [
+        Category::Appearance,
+        Category::Interface,
+        Category::System,
+        Category::Advanced,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Category::Appearance => "Apariencia",
+            Category::Interface => "Interfaz",
+            Category::System => "Sistema",
+            Category::Advanced => "Avanzado",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Category::Appearance => "palette",
+            Category::Interface => "dashboard",
+            Category::System => "settings",
+            Category::Advanced => "build",
+        }
+    }
+
+    /// Pages that belong to this category, in order.
+    fn pages(self) -> Vec<Page> {
+        Page::ALL.iter().copied().filter(|p| p.category() == self).collect()
+    }
+}
+
+/// A clickable region registered during draw, resolved on pointer press.
 #[derive(Debug, Clone)]
 struct Hit {
     x: f64,
@@ -105,6 +192,8 @@ enum Action {
     ToggleAutomatic,
     ToggleTint,
     ToggleAnimation,
+    ToggleTransparencyGlobal,
+    ToggleAccentGlobal,
     SliderUiScale,
     SliderBackground,
     SliderContent,
@@ -112,7 +201,16 @@ enum Action {
     SliderSizes,
     SliderFonts,
     SliderAnimation,
+    SliderComponentScale(String),
+    SliderComponentTransparency(String),
+    ToggleComponent(String),
     CycleColor(String),
+    OpenPicker(String),
+    OpenComponentPicker(String),
+    PickerSv,
+    PickerHue,
+    PickerPreset(String),
+    PickerClose,
     // Barra
     ToggleBarBackground,
     ToggleDividers,
@@ -142,6 +240,24 @@ enum Action {
 pub struct Settings {
     config: maple_config::Config,
     theme: Theme,
+    /// UI scale captured when the panel opened; the layout is built from this,
+    /// not from the live value, so sliders keep their position while dragging.
+    frozen_ui_scale: f64,
+    /// Token key currently open in the colour picker (`None` = closed).
+    picker_key: Option<String>,
+    /// Hue 0..360 and saturation/value 0..1 of the picker.
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    /// Scroll offset of the content area (pixels).
+    scroll: f64,
+    /// Max scroll offset allowed, computed while drawing.
+    max_scroll: f64,
+    /// Height the content actually needed last frame.
+    content_used: f64,
+    /// Rectangles of the SV square and the hue strip, recorded while drawing.
+    picker_sv: Option<(f64, f64, f64, f64)>,
+    picker_hue: Option<(f64, f64, f64, f64)>,
     page: Page,
     hits: Vec<Hit>,
     dragging: Option<Action>,
@@ -155,9 +271,20 @@ impl Settings {
     pub fn new() -> Self {
         let config = maple_config::Config::load().unwrap_or_default();
         let theme = config.theme();
+        let frozen_ui_scale = theme.ui_scale as f64;
         Settings {
             config,
             theme,
+            frozen_ui_scale,
+            scroll: 0.0,
+            max_scroll: 0.0,
+            content_used: 0.0,
+            picker_key: None,
+            picker_h: 0.0,
+            picker_s: 0.0,
+            picker_v: 1.0,
+            picker_sv: None,
+            picker_hue: None,
             page: Page::Personalization,
             hits: Vec::new(),
             dragging: None,
@@ -201,6 +328,19 @@ impl Settings {
         }
     }
 
+    /// Resolve a design pixel against the frozen geometry. Using the live
+    /// `self.s()` here made the panel shift while a scale slider was being
+    /// dragged, which desynced the track from the cursor.
+    /// Resolve a design pixel against the frozen UI scale.
+    ///
+    /// Only `ui_scale` participates: `fonts.scale` (0.6 in configs imported
+    /// from caelestia) must affect *text sizes* only. Multiplying layout
+    /// geometry by it shrank the whole panel to 60%, cramping the controls and
+    /// desyncing the slider tracks from the cursor.
+    fn s(&self, v: f64) -> f64 {
+        v * self.frozen_ui_scale
+    }
+
     fn hit(&self, x: f64, y: f64) -> Option<Action> {
         self.hits
             .iter()
@@ -225,7 +365,43 @@ impl Settings {
             Action::SliderSizes => self.config.personalization.sizes.scale = 0.5 + t * 1.5,
             Action::SliderFonts => self.config.personalization.fonts.scale = 0.5 + t * 1.5,
             Action::SliderAnimation => self.config.personalization.animation.speed = t * 2.0,
+            Action::SliderComponentScale(name) => {
+                let entry = self
+                    .config
+                    .personalization
+                    .components
+                    .entry(name.clone())
+                    .or_default();
+                entry.scale = Some(0.5 + t * 1.5);
+            }
+            Action::SliderComponentTransparency(name) => {
+                let entry = self
+                    .config
+                    .personalization
+                    .components
+                    .entry(name.clone())
+                    .or_default();
+                entry.transparency = Some(t);
+            }
             _ => return,
+        }
+        self.apply_live();
+    }
+
+    /// Write the picker's current HSV as the token's hex colour, live.
+    fn commit_picker_color(&mut self) {
+        let Some(key) = self.picker_key.clone() else { return };
+        let hex = hsv_to_hex(self.picker_h, self.picker_s, self.picker_v);
+        if let Some(name) = key.strip_prefix("component:") {
+            let entry = self
+                .config
+                .personalization
+                .components
+                .entry(name.to_string())
+                .or_default();
+            entry.accent = Some(hex);
+        } else {
+            self.config.personalization.colors.insert(key, hex);
         }
         self.apply_live();
     }
@@ -254,6 +430,54 @@ impl Settings {
     }
 }
 
+
+/// Convert HSV (h 0..360, s/v 0..1) to an `#RRGGBB` string.
+fn hsv_to_hex(h: f32, s: f32, v: f32) -> String {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8
+    )
+}
+
+/// Parse `#RRGGBB` into HSV.
+fn hex_to_hsv(hex: &str) -> Option<(f32, f32, f32)> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let hue = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let sat = if max == 0.0 { 0.0 } else { d / max };
+    Some((hue.rem_euclid(360.0), sat, max))
+}
+
 impl Module for Settings {
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
         self.theme = theme.clone();
@@ -274,8 +498,8 @@ impl Module for Settings {
         // NO scrim: the desktop stays visible around the panel.
 
         // Panel.
-        let panel_w = theme.px(980.0).min(w - theme.px(80.0));
-        let panel_h = theme.px(660.0).min(h - theme.px(80.0));
+        let panel_w = self.s(980.0).min(w - self.s(80.0));
+        let panel_h = self.s(660.0).min(h - self.s(80.0));
         let px = (w - panel_w) / 2.0;
         let py = (h - panel_h) / 2.0;
         let radius = theme.rounding.large as f64;
@@ -291,72 +515,185 @@ impl Module for Settings {
             pango::Weight::Bold,
             theme.colors.on_layer1,
             1.0,
-            px + theme.px(24.0),
-            py + theme.px(18.0),
-            Some(panel_w - theme.px(120.0)),
+            px + self.s(24.0),
+            py + self.s(18.0),
+            Some(panel_w - self.s(120.0)),
             true,
         );
-        let close_x = px + panel_w - theme.px(44.0);
-        let close_y = py + theme.px(16.0);
-        fill_rounded(cr, close_x, close_y, theme.px(28.0), theme.px(28.0), theme.px(14.0), theme.colors.layer2_base);
-        draw_icon(cr, theme, "close", theme.px(18.0), theme.colors.on_layer2, 1.0, close_x + theme.px(14.0), close_y + theme.px(14.0));
-        self.hits.push(Hit { x: close_x, y: close_y, w: theme.px(28.0), h: theme.px(28.0), action: Action::Close });
+        let close_x = px + panel_w - self.s(44.0);
+        let close_y = py + self.s(16.0);
+        fill_rounded(cr, close_x, close_y, self.s(28.0), self.s(28.0), self.s(14.0), theme.colors.layer2_base);
+        draw_icon(cr, theme, "close", self.s(18.0), theme.colors.on_layer2, 1.0, close_x + self.s(14.0), close_y + self.s(14.0));
+        self.hits.push(Hit { x: close_x, y: close_y, w: self.s(28.0), h: self.s(28.0), action: Action::Close });
 
-        // Left navigation rail.
-        let nav_w = theme.px(210.0);
-        let nav_x = px + theme.px(16.0);
-        let mut nav_y = py + theme.px(72.0);
-        for page in Page::ALL {
-            let selected = page == self.page;
-            let bg = if selected { theme.colors.primary_container } else { theme.colors.layer1_base };
-            fill_rounded(cr, nav_x, nav_y, nav_w, theme.px(40.0), theme.rounding.small as f64, bg);
-            let fg = if selected { theme.colors.on_primary_container } else { theme.colors.on_layer1 };
-            draw_icon(cr, theme, page.icon(), theme.px(18.0), fg, 1.0, nav_x + theme.px(22.0), nav_y + theme.px(20.0));
+        // Left navigation rail, grouped like Android Settings: a category
+        // header followed by its pages.
+        let nav_w = self.s(224.0);
+        let nav_x = px + self.s(12.0);
+        let mut nav_y = py + self.s(64.0);
+        for category in Category::ALL {
+            // Category header (small caps label + icon).
+            draw_icon(
+                cr,
+                theme,
+                category.icon(),
+                self.s(13.0),
+                theme.colors.on_layer1,
+                0.55,
+                nav_x + self.s(12.0),
+                nav_y + self.s(8.0),
+            );
             draw_text(
                 cr,
-                page.label(),
+                &category.label().to_uppercase(),
                 &theme.fonts.family.main,
-                theme.fonts.size.normal as f64,
-                pango::Weight::Medium,
-                fg,
-                1.0,
-                nav_x + theme.px(42.0),
-                nav_y + theme.px(10.0),
-                Some(nav_w - theme.px(50.0)),
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Bold,
+                theme.colors.on_layer1,
+                0.55,
+                nav_x + self.s(24.0),
+                nav_y,
+                Some(nav_w - self.s(30.0)),
                 true,
             );
-            self.hits.push(Hit {
-                x: nav_x,
-                y: nav_y,
-                w: nav_w,
-                h: theme.px(40.0),
-                action: Action::SelectPage(page),
-            });
-            nav_y += theme.px(46.0);
+            nav_y += self.s(20.0);
+
+            for page in category.pages() {
+                let selected = page == self.page;
+                let row_h = self.s(36.0);
+                let bg = if selected {
+                    theme.colors.primary_container
+                } else {
+                    theme.colors.layer1_base
+                };
+                fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.small as f64, bg);
+                let fg = if selected {
+                    theme.colors.on_primary_container
+                } else {
+                    theme.colors.on_layer1
+                };
+                draw_icon(
+                    cr,
+                    theme,
+                    page.icon(),
+                    self.s(17.0),
+                    fg,
+                    1.0,
+                    nav_x + self.s(20.0),
+                    nav_y + row_h / 2.0,
+                );
+                draw_text(
+                    cr,
+                    page.label(),
+                    &theme.fonts.family.main,
+                    theme.fonts.size.small as f64,
+                    if selected { pango::Weight::Semibold } else { pango::Weight::Normal },
+                    fg,
+                    1.0,
+                    nav_x + self.s(38.0),
+                    nav_y + self.s(9.0),
+                    Some(nav_w - self.s(46.0)),
+                    true,
+                );
+                self.hits.push(Hit {
+                    x: nav_x,
+                    y: nav_y,
+                    w: nav_w,
+                    h: row_h,
+                    action: Action::SelectPage(page),
+                });
+                nav_y += row_h + self.s(2.0);
+            }
+            nav_y += self.s(10.0);
         }
 
-        // Content area.
-        let cx = px + nav_w + theme.px(40.0);
-        let cw = panel_w - nav_w - theme.px(64.0);
-        let mut cy = py + theme.px(76.0);
+        // Content area: clipped and scrolled so scaled content never bleeds
+        // under the footer or outside the panel.
+        let cx = px + nav_w + self.s(40.0);
+        let cw = panel_w - nav_w - self.s(64.0);
+        let content_top = py + self.s(72.0);
+        let content_bottom = py + panel_h - self.s(64.0);
+        let content_h = (content_bottom - content_top).max(0.0);
+
+        cr.save().ok();
+        cr.rectangle(cx - self.s(8.0), content_top, cw + self.s(16.0), content_h);
+        cr.clip();
+
+        // Page title + description, Android style: the description explains
+        // what the page controls before the first setting.
+        {
+            cr.save().ok();
+            cr.rectangle(cx - self.s(8.0), content_top, cw + self.s(16.0), content_h);
+            cr.clip();
+            draw_text(
+                cr,
+                self.page.label(),
+                &theme.fonts.family.title,
+                theme.fonts.size.larger as f64,
+                pango::Weight::Semibold,
+                theme.colors.on_layer1,
+                1.0,
+                cx,
+                content_top - self.scroll,
+                Some(cw),
+                true,
+            );
+            draw_text(
+                cr,
+                self.page.description(),
+                &theme.fonts.family.main,
+                theme.fonts.size.small as f64,
+                pango::Weight::Normal,
+                theme.colors.on_layer1,
+                0.6,
+                cx,
+                content_top - self.scroll + self.s(24.0),
+                Some(cw),
+                true,
+            );
+            cr.restore().ok();
+        }
+
+        // Clamp the scroll offset so the content cannot be scrolled past its end.
+        self.scroll = self.scroll.min(self.max_scroll).max(0.0);
+        let mut cy = content_top - self.scroll + self.s(56.0);
 
         match self.page {
             Page::Personalization => cy = self.draw_personalization(cr, theme, cx, cy, cw),
-            Page::General => cy = self.draw_general(cr, theme, cx, cy, cw),
+            Page::Accents => cy = self.draw_accents(cr, theme, cx, cy, cw),
+            Page::Wallpaper => cy = self.draw_wallpaper(cr, theme, cx, cy, cw),
             Page::Bar => cy = self.draw_bar(cr, theme, cx, cy, cw),
-            Page::Desktop => cy = self.draw_desktop(cr, theme, cx, cy, cw),
-            Page::Interface => cy = self.draw_interface(cr, theme, cx, cy, cw),
-            Page::Services => cy = self.draw_services(cr, theme, cx, cy, cw),
+            Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
+            Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
+            Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
+            Page::Network => cy = self.draw_network(cr, theme, cx, cy, cw),
             Page::Hyprland => cy = self.draw_hyprland(cr, theme, cx, cy, cw),
+            Page::Updates => cy = self.draw_updates(cr, theme, cx, cy, cw),
             Page::About => cy = self.draw_about(cr, theme, cx, cy, cw),
         }
-        let _ = cy;
+        // Content height actually used, for scroll clamping.
+        self.content_used = cy + self.scroll - content_top;
+        self.max_scroll = (self.content_used - content_h).max(0.0);
+        cr.restore().ok();
+
+        // Scrollbar hint on the right edge of the content area.
+        if self.content_used > content_h {
+            let track_x = cx + cw + self.s(6.0);
+            let track_w = self.s(4.0);
+            fill_rounded(cr, track_x, content_top, track_w, content_h, track_w / 2.0, theme.colors.layer2_base);
+            let frac = (content_h / self.content_used) as f64;
+            let thumb_h = (content_h * frac).max(self.s(24.0));
+            let max_scroll = (self.content_used - content_h).max(1.0);
+            let t = (self.scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = content_top + t * (content_h - thumb_h);
+            fill_rounded(cr, track_x, thumb_y, track_w, thumb_h, track_w / 2.0, theme.colors.primary);
+        }
 
         // Footer: save button + status.
-        let save_w = theme.px(120.0);
-        let save_x = px + panel_w - save_w - theme.px(24.0);
-        let save_y = py + panel_h - theme.px(52.0);
-        fill_rounded(cr, save_x, save_y, save_w, theme.px(36.0), theme.rounding.small as f64, theme.colors.primary);
+        let save_w = self.s(120.0);
+        let save_x = px + panel_w - save_w - self.s(24.0);
+        let save_y = py + panel_h - self.s(52.0);
+        fill_rounded(cr, save_x, save_y, save_w, self.s(36.0), theme.rounding.small as f64, theme.colors.primary);
         let (tw, th) = measure_text("Guardar", &theme.fonts.family.main, theme.fonts.size.normal as f64, pango::Weight::Medium);
         draw_text(
             cr,
@@ -367,11 +704,11 @@ impl Module for Settings {
             theme.colors.on_primary,
             1.0,
             save_x + (save_w - tw) / 2.0,
-            save_y + (theme.px(36.0) - th) / 2.0,
+            save_y + (self.s(36.0) - th) / 2.0,
             None,
             false,
         );
-        self.hits.push(Hit { x: save_x, y: save_y, w: save_w, h: theme.px(36.0), action: Action::Save });
+        self.hits.push(Hit { x: save_x, y: save_y, w: save_w, h: self.s(36.0), action: Action::Save });
 
         if !self.status.is_empty() {
             draw_text(
@@ -382,9 +719,9 @@ impl Module for Settings {
                 pango::Weight::Normal,
                 theme.colors.success,
                 1.0,
-                px + theme.px(24.0),
-                save_y + theme.px(10.0),
-                Some(panel_w - theme.px(200.0)),
+                px + self.s(24.0),
+                save_y + self.s(10.0),
+                Some(panel_w - self.s(200.0)),
                 true,
             );
         }
@@ -398,7 +735,10 @@ impl Module for Settings {
                 }
                 if let Some(action) = self.hit(x, y) {
                     match action {
-                        Action::SelectPage(p) => self.page = p,
+                        Action::SelectPage(p) => {
+                            self.page = p;
+                            self.scroll = 0.0;
+                        }
                         Action::Close => return Flow::Exit,
                         Action::Save => self.save(),
                         Action::ToggleTransparency => {
@@ -422,6 +762,80 @@ impl Module for Settings {
                             self.apply_live();
                         }
                         Action::CycleColor(key) => self.cycle_color(&key),
+                        Action::OpenPicker(key) => {
+                            // Seed the picker from the token's current colour.
+                            let current = self
+                                .config
+                                .personalization
+                                .colors
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    self.theme.colors.by_name(&key).to_hex()
+                                });
+                            if let Some((h, sv, v)) = hex_to_hsv(&current) {
+                                self.picker_h = h;
+                                self.picker_s = sv;
+                                self.picker_v = v;
+                            }
+                            self.picker_key = Some(key);
+                        }
+                        Action::PickerPreset(hex) => {
+                            if let Some((h, sv, v)) = hex_to_hsv(&hex) {
+                                self.picker_h = h;
+                                self.picker_s = sv;
+                                self.picker_v = v;
+                                // With no picker open, apply to the global primary.
+                                if self.picker_key.is_none() {
+                                    self.picker_key = Some("primary".into());
+                                }
+                                self.commit_picker_color();
+                            }
+                        }
+                        Action::PickerClose => {
+                            self.picker_key = None;
+                        }
+                        Action::ToggleTransparencyGlobal => {
+                            self.config.personalization.transparency_global =
+                                !self.config.personalization.transparency_global;
+                            self.apply_live();
+                        }
+                        Action::ToggleAccentGlobal => {
+                            self.config.personalization.accent_global =
+                                !self.config.personalization.accent_global;
+                            self.apply_live();
+                        }
+                        Action::OpenComponentPicker(name) => {
+                            // Reuse the picker but remember the component token.
+                            let current = self
+                                .config
+                                .personalization
+                                .components
+                                .get(&name)
+                                .and_then(|o| o.accent.clone())
+                                .unwrap_or_else(|| self.theme.palette.primary.to_hex());
+                            if let Some((h, sv, v)) = hex_to_hsv(&current) {
+                                self.picker_h = h;
+                                self.picker_s = sv;
+                                self.picker_v = v;
+                            }
+                            self.picker_key = Some(format!("component:{name}"));
+                        }
+                        Action::ToggleComponent(name) => {
+                            let entry = self
+                                .config
+                                .personalization
+                                .components
+                                .entry(name.clone())
+                                .or_default();
+                            let now = entry.enabled.unwrap_or(true);
+                            entry.enabled = Some(!now);
+                            self.apply_live();
+                        }
+                        Action::PickerSv | Action::PickerHue => {
+                            self.dragging = Some(action);
+                            // Apply at the press point immediately.
+                        }
                         Action::ToggleBarBackground => {
                             self.config.modules.bar.show_background = !self.config.modules.bar.show_background;
                             self.apply_live();
@@ -502,9 +916,33 @@ impl Module for Settings {
                 }
                 Flow::Idle
             }
-            ModuleEvent::PointerMove(x, _y) => {
+            ModuleEvent::PointerMove(x, y) => {
                 if let Some(action) = self.dragging.clone() {
-                    self.apply_slider(&action, x);
+                    match action {
+                        Action::PickerSv => {
+                            if let Some((sx, sy, sw, sh)) = self.picker_sv {
+                                self.picker_s = ((x - sx) / sw).clamp(0.0, 1.0) as f32;
+                                self.picker_v = (1.0 - (y - sy) / sh).clamp(0.0, 1.0) as f32;
+                                self.commit_picker_color();
+                            }
+                        }
+                        Action::PickerHue => {
+                            if let Some((_hx, hy, _hw, hh)) = self.picker_hue {
+                                self.picker_h = (((y - hy) / hh).clamp(0.0, 1.0) * 360.0) as f32;
+                                self.commit_picker_color();
+                            }
+                        }
+                        other => self.apply_slider(&other, x),
+                    }
+                    return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::Scroll(delta) => {
+                // Scroll the content area; clamp to what was actually drawn.
+                if self.content_used > 0.0 {
+                    self.scroll = (self.scroll - delta * 40.0)
+                        .clamp(0.0, self.max_scroll.max(0.0));
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -533,6 +971,11 @@ impl Module for Settings {
 // ---------------------------------------------------------------------------
 impl Settings {
     fn draw_personalization(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        // When the colour picker is open it replaces the page content: drawn at
+        // the top so it is never pushed outside the clipped scroll area.
+        if self.picker_key.is_some() {
+            return self.draw_picker(cr, theme, x, y, w);
+        }
         let mut cy = y;
         cy = self.draw_slider(cr, theme, x, cy, w, "Escala de interfaz", (self.config.personalization.ui_scale - 0.5) / 1.5, Action::SliderUiScale);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Transparencia activada", self.config.personalization.transparency.enabled, Action::ToggleTransparency);
@@ -552,28 +995,348 @@ impl Settings {
             ("layer0", "Layer 0"),
             ("error", "Error"),
         ];
-        let sw = theme.px(56.0);
-        let gap = theme.px(12.0);
+        let sw = self.s(56.0);
+        let gap = self.s(12.0);
         let mut sx = x;
         for (key, label) in swatches {
             let color = theme.colors.by_name(key);
             fill_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, color);
             stroke_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, 1.0, theme.colors.outline_variant);
-            draw_text(cr, label, &theme.fonts.family.main, theme.fonts.size.smallest as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.85, sx, cy + sw + theme.px(4.0), Some(sw + theme.px(10.0)), true);
-            self.hits.push(Hit { x: sx, y: cy, w: sw, h: sw, action: Action::CycleColor(key.to_string()) });
+            draw_text(cr, label, &theme.fonts.family.main, theme.fonts.size.smallest as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.85, sx, cy + sw + self.s(4.0), Some(sw + self.s(10.0)), true);
+            self.hits.push(Hit { x: sx, y: cy, w: sw, h: sw, action: Action::OpenPicker(key.to_string()) });
             sx += sw + gap;
         }
-        cy + sw + theme.px(30.0)
+        cy + sw + self.s(24.0)
     }
 
-    fn draw_general(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+    /// Acentos: modern colour cards with a big preview, hex field and presets.
+    fn draw_accents(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Mostrar fecha en el reloj", self.config.modules.bar.clock.show_date, Action::ToggleClockDateGeneral);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Animaciones activadas", self.config.personalization.animation.enabled, Action::ToggleAnimations);
-        draw_text(cr, "Idioma: Español (heredado del sistema)", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-        cy + theme.px(30.0)
+
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Un solo acento para todo el sistema",
+            self.config.personalization.accent_global,
+            Action::ToggleAccentGlobal,
+        );
+
+        // Big preview card of the effective accent.
+        let accent = theme.palette.primary;
+        let card_h = self.s(84.0);
+        fill_rounded(cr, x, cy, w, card_h, theme.rounding.normal as f64, accent);
+        draw_text(
+            cr,
+            &accent.to_hex(),
+            &theme.fonts.family.monospace,
+            theme.fonts.size.large as f64,
+            pango::Weight::Bold,
+            if accent.is_dark() { theme.palette.on_primary } else { theme.palette.on_primary },
+            1.0,
+            x + self.s(16.0),
+            cy + self.s(30.0),
+            Some(w - self.s(32.0)),
+            false,
+        );
+        draw_text(
+            cr,
+            "Color de acento activo",
+            &theme.fonts.family.main,
+            theme.fonts.size.small as f64,
+            pango::Weight::Normal,
+            if accent.is_dark() { theme.palette.on_primary } else { theme.palette.on_primary },
+            0.8,
+            x + self.s(16.0),
+            cy + self.s(56.0),
+            Some(w - self.s(32.0)),
+            true,
+        );
+        self.hits.push(Hit {
+            x,
+            y: cy,
+            w,
+            h: card_h,
+            action: Action::OpenPicker("primary".into()),
+        });
+        cy += card_h + self.s(16.0);
+
+        // Preset swatch row.
+        const PRESETS: [&str; 12] = [
+            "#B1C5FF", "#E0BBDD", "#B5CCBA", "#FFB4AB",
+            "#FFD8E4", "#C0C6DC", "#8D6D8C", "#6076AC",
+            "#F5C2E7", "#94E2D5", "#FAB387", "#F38BA8",
+        ];
+        let sw = self.s(34.0);
+        let gap = self.s(10.0);
+        let mut sx = x;
+        for preset in PRESETS {
+            let color = maple_theme::Rgba::from_hex(preset).unwrap_or_default();
+            fill_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, color);
+            stroke_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, 1.0, theme.colors.outline_variant);
+            self.hits.push(Hit {
+                x: sx,
+                y: cy,
+                w: sw,
+                h: sw,
+                action: Action::PickerPreset(preset.to_string()),
+            });
+            sx += sw + gap;
+            if sx + sw > x + w {
+                sx = x;
+                cy += sw + gap;
+            }
+        }
+        cy += sw + self.s(20.0);
+
+        // Per-component accents when the global switch is off.
+        if !self.config.personalization.accent_global {
+            for name in maple_theme::COMPONENTS {
+                let ov = self.config.personalization.components.get(name).cloned().unwrap_or_default();
+                let color = ov
+                    .accent
+                    .as_deref()
+                    .and_then(maple_theme::Rgba::from_hex)
+                    .unwrap_or(theme.palette.primary);
+                let row_h = self.s(44.0);
+                fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, theme.colors.layer2_base);
+                draw_text(
+                    cr,
+                    name,
+                    &theme.fonts.family.main,
+                    theme.fonts.size.normal as f64,
+                    pango::Weight::Medium,
+                    theme.colors.on_layer2,
+                    1.0,
+                    x + self.s(14.0),
+                    cy + self.s(12.0),
+                    Some(w * 0.4),
+                    true,
+                );
+                // Colour chip on the right.
+                let chip = self.s(24.0);
+                let chip_x = x + w - chip - self.s(14.0);
+                fill_rounded(cr, chip_x, cy + (row_h - chip) / 2.0, chip, chip, chip / 2.0, color);
+                stroke_rounded(cr, chip_x, cy + (row_h - chip) / 2.0, chip, chip, chip / 2.0, 1.0, theme.colors.outline_variant);
+                self.hits.push(Hit {
+                    x,
+                    y: cy,
+                    w,
+                    h: row_h,
+                    action: Action::OpenComponentPicker(name.to_string()),
+                });
+                cy += row_h + self.s(6.0);
+            }
+        }
+
+        // The picker, when open, replaces the page.
+        if self.picker_key.is_some() {
+            return self.draw_picker(cr, theme, x, y, w);
+        }
+        cy
     }
 
+    /// Fondo de pantalla.
+    fn draw_wallpaper(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Módulo de fondos activado",
+            self.config.modules.wallpaper.enabled,
+            Action::ToggleWallpaperModule,
+        );
+        let dir = self
+            .config
+            .modules
+            .wallpaper
+            .directory
+            .clone()
+            .unwrap_or_else(|| "~/Pictures/Wallpapers".into());
+        draw_text(
+            cr,
+            &format!("Carpeta de fondos: {dir}"),
+            &theme.fonts.family.main,
+            theme.fonts.size.small as f64,
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.7,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy + self.s(30.0)
+    }
+
+    /// Paneles: per-component scale and transparency (atomic customization).
+    fn draw_panels(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Transparencia global para todos los paneles",
+            self.config.personalization.transparency_global,
+            Action::ToggleTransparencyGlobal,
+        );
+
+        // One block per component with its own scale slider.
+        for name in ["sidebar", "dock", "notifications", "osd", "media", "overview"] {
+            let ov = self
+                .config
+                .personalization
+                .components
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+
+            // Header row with the component name and its enable toggle.
+            let enabled = ov.enabled.unwrap_or(true);
+            cy = self.draw_toggle(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                &format!("● {name}"),
+                enabled,
+                Action::ToggleComponent(name.to_string()),
+            );
+
+            // Its own scale slider (1.0 = inherit).
+            let scale = ov.scale.unwrap_or(1.0);
+            cy = self.draw_slider(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                &format!("   escala de {name}"),
+                (scale - 0.5) / 1.5,
+                Action::SliderComponentScale(name.to_string()),
+            );
+
+            // Its own transparency, only when the global switch is off.
+            if !self.config.personalization.transparency_global {
+                let t = ov
+                    .transparency
+                    .unwrap_or(self.config.personalization.transparency.content_transparency);
+                cy = self.draw_slider(
+                    cr,
+                    theme,
+                    x,
+                    cy,
+                    w,
+                    &format!("   transparencia de {name}"),
+                    t,
+                    Action::SliderComponentTransparency(name.to_string()),
+                );
+            }
+            cy += self.s(8.0);
+        }
+        cy
+    }
+
+    /// Notificaciones.
+    fn draw_notifications(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Notificaciones activadas",
+            self.config.modules.notifications.enabled,
+            Action::ToggleNotifications,
+        );
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "No molestar",
+            self.config.modules.notifications.do_not_disturb,
+            Action::ToggleDnd,
+        );
+        let info = format!(
+            "tiempo en pantalla: {} s · máximo visibles: {}",
+            self.config.modules.notifications.timeout_ms / 1000,
+            self.config.modules.notifications.max_visible
+        );
+        draw_text(
+            cr,
+            &info,
+            &theme.fonts.family.main,
+            theme.fonts.size.small as f64,
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.7,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy + self.s(30.0)
+    }
+
+    /// Energía.
+    fn draw_power(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let cy = y;
+        // Live battery state from /sys.
+        let mut lines = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !e.file_name().to_string_lossy().starts_with("BAT") {
+                    continue;
+                }
+                let cap = std::fs::read_to_string(p.join("capacity")).unwrap_or_default();
+                let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+                lines.push(format!("Batería: {}% · {}", cap.trim(), status.trim()));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("Sin batería detectada".into());
+        }
+        let mut yy = cy;
+        for line in lines {
+            draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.normal as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.9, x, yy, Some(w), true);
+            yy += self.s(24.0);
+        }
+        yy + self.s(16.0)
+    }
+
+    /// Red.
+    fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        if let Ok(out) = std::process::Command::new("nmcli").args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let text = format!("{} · {} · {}", parts[0], parts[1], parts[2]);
+                draw_text(cr, &text, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.85, x, cy, Some(w), true);
+                cy += self.s(22.0);
+            }
+        } else {
+            draw_text(cr, "nmcli no disponible", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
+            cy += self.s(22.0);
+        }
+        cy + self.s(16.0)
+    }
+
+    /// Actualizaciones.
+    fn draw_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Comprobar actualizaciones",
+            self.config.updates.enabled,
+            Action::ToggleUpdates,
+        );
+        let info = format!(
+            "repositorio: {}  ·  canal: {}",
+            self.config.updates.repository, self.config.updates.channel
+        );
+        draw_text(cr, &info, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
+        cy += self.s(24.0);
+        draw_text(cr, "Sistema: pacman + AUR se cuentan en el provider de actualizaciones.", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
+        cy + self.s(28.0)
+    }
+
+    /// Barra: contenido y disposición.
     fn draw_bar(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         cy = self.draw_toggle(cr, theme, x, cy, w, "Fondo de la barra", self.config.modules.bar.show_background, Action::ToggleBarBackground);
@@ -597,63 +1360,23 @@ impl Settings {
         cy
     }
 
-    fn draw_desktop(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
-        let mut cy = y;
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Módulo de fondos activado", self.config.modules.wallpaper.enabled, Action::ToggleWallpaperModule);
-        let dir = self
-            .config
-            .modules
-            .wallpaper
-            .directory
-            .clone()
-            .unwrap_or_else(|| "~/Pictures/Wallpapers".into());
-        draw_text(cr, &format!("Carpeta de fondos: {dir}"), &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-        cy + theme.px(30.0)
-    }
-
-    fn draw_interface(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
-        let mut cy = y;
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de interfaz", (self.config.personalization.ui_scale - 0.5) / 1.5, Action::SliderUiScale);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de fuentes", (self.config.personalization.fonts.scale - 0.5) / 1.5, Action::SliderFonts);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de redondeo", (self.config.personalization.rounding.scale - 0.5) / 1.5, Action::SliderRounding);
-        let info = format!(
-            "fuente: {}  ·  iconos: {}",
-            theme.fonts.family.main, theme.fonts.family.icon_material
-        );
-        draw_text(cr, &info, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-        cy + theme.px(30.0)
-    }
-
-    fn draw_services(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
-        let mut cy = y;
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Notificaciones", self.config.modules.notifications.enabled, Action::ToggleNotifications);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "No molestar", self.config.modules.notifications.do_not_disturb, Action::ToggleDnd);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Comprobar actualizaciones", self.config.updates.enabled, Action::ToggleUpdates);
-        let info = format!(
-            "repositorio: {}  ·  canal: {}",
-            self.config.updates.repository, self.config.updates.channel
-        );
-        draw_text(cr, &info, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-        cy + theme.px(30.0)
-    }
-
     fn draw_hyprland(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         // Reload button.
-        let bw = theme.px(160.0);
-        let bh = theme.px(36.0);
+        let bw = self.s(160.0);
+        let bh = self.s(36.0);
         fill_rounded(cr, x, cy, bw, bh, theme.rounding.small as f64, theme.colors.primary);
         let (tw, th) = measure_text("Recargar Hyprland", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium);
         draw_text(cr, "Recargar Hyprland", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium, theme.colors.on_primary, 1.0, x + (bw - tw) / 2.0, cy + (bh - th) / 2.0, None, false);
         self.hits.push(Hit { x, y: cy, w: bw, h: bh, action: Action::ReloadHyprland });
-        cy += bh + theme.px(16.0);
+        cy += bh + self.s(16.0);
 
         // Live info from hyprctl.
         if let Ok(out) = std::process::Command::new("hyprctl").args(["version"]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             let first = text.lines().next().unwrap_or("");
             draw_text(cr, first, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
-            cy += theme.px(22.0);
+            cy += self.s(22.0);
         }
         if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
@@ -668,7 +1391,7 @@ impl Settings {
                             m["scale"].as_f64().unwrap_or(1.0),
                         );
                         draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-                        cy += theme.px(20.0);
+                        cy += self.s(20.0);
                     }
                 }
             }
@@ -679,7 +1402,7 @@ impl Settings {
     fn draw_about(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         draw_text(cr, "maple-shell", &theme.fonts.family.title, theme.fonts.size.huge as f64, pango::Weight::Bold, theme.colors.primary, 1.0, x, cy, Some(w), true);
-        cy += theme.px(34.0);
+        cy += self.s(34.0);
         let lines = [
             format!("Versión {}", env!("CARGO_PKG_VERSION")),
             "Shell nativo en Rust para Hyprland".to_string(),
@@ -689,16 +1412,135 @@ impl Settings {
         ];
         for line in lines {
             draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
-            cy += theme.px(22.0);
+            cy += self.s(22.0);
         }
-        cy += theme.px(10.0);
+        cy += self.s(10.0);
         let stats = format!(
             "{} módulos · {} providers · bus con estado retenido",
             crate::MODULE_COUNT,
             maple_providers::PROVIDER_COUNT
         );
         draw_text(cr, &stats, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
-        cy + theme.px(24.0)
+        cy + self.s(24.0)
+    }
+
+
+    /// Draw the visual colour picker: SV square, hue strip, hex field and
+    /// preset swatches. Recorded rects are used for click/drag handling.
+    fn draw_picker(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let Some(key) = self.picker_key.clone() else { return y };
+        let mut cy = y;
+
+        // Header: token name + current hex.
+        let hex = hsv_to_hex(self.picker_h, self.picker_s, self.picker_v);
+        draw_text(
+            cr,
+            &format!("Color: {key}"),
+            &theme.fonts.family.title,
+            theme.fonts.size.normal as f64,
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            1.0,
+            x,
+            cy,
+            Some(w * 0.5),
+            true,
+        );
+        // Hex field (opaque, monospace).
+        let hw = self.s(96.0);
+        let hh = self.s(28.0);
+        let hx = x + w - hw - self.s(36.0);
+        fill_rounded(cr, hx, cy - self.s(4.0), hw, hh, theme.rounding.small as f64, theme.colors.layer2_base);
+        draw_text(
+            cr,
+            &hex,
+            &theme.fonts.family.monospace,
+            theme.fonts.size.small as f64,
+            pango::Weight::Bold,
+            theme.colors.on_layer2,
+            1.0,
+            hx + self.s(10.0),
+            cy + self.s(4.0),
+            Some(hw - self.s(20.0)),
+            false,
+        );
+        // Close button.
+        let cw = self.s(24.0);
+        fill_rounded(cr, x + w - cw, cy - self.s(4.0), cw, cw, cw / 2.0, theme.colors.layer2_base);
+        draw_icon(cr, theme, "close", self.s(14.0), theme.colors.on_layer2, 1.0, x + w - cw / 2.0, cy - self.s(4.0) + cw / 2.0);
+        self.hits.push(Hit { x: x + w - cw, y: cy - self.s(4.0), w: cw, h: cw, action: Action::PickerClose });
+        cy += hh + self.s(10.0);
+
+        // SV square: white->hue horizontally, transparent->black vertically.
+        let sq = w.min(self.s(260.0));
+        let sq_h = sq * 0.62;
+        self.draw_sv_square(cr, theme, x, cy, sq, sq_h);
+        self.picker_sv = Some((x, cy, sq, sq_h));
+
+        // Marker on the SV square.
+        let mx = x + self.picker_s as f64 * sq;
+        let my = cy + (1.0 - self.picker_v as f64) * sq_h;
+        cr.new_sub_path();
+        cr.arc(mx, my, self.s(6.0), 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        cr.set_line_width(2.0);
+        cr.stroke().ok();
+        cr.new_sub_path();
+        cr.arc(mx, my, self.s(6.0) + 1.5, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.8);
+        cr.set_line_width(1.0);
+        cr.stroke().ok();
+
+        // Hue strip to the right of the square.
+        let hx2 = x + sq + self.s(16.0);
+        let hw2 = self.s(22.0);
+        let steps = 36;
+        for i in 0..steps {
+            let t = i as f64 / steps as f64;
+            let rr = maple_theme::Rgba::from_hex(&hsv_to_hex((t * 360.0) as f32, 1.0, 1.0)).unwrap_or_default();
+            fill_rounded(cr, hx2, cy + t * sq_h, hw2, sq_h / steps as f64 + 1.5, 0.0, rr);
+        }
+        self.picker_hue = Some((hx2, cy, hw2, sq_h));
+        let hy = cy + (self.picker_h as f64 / 360.0) * sq_h;
+        fill_rounded(cr, hx2 - self.s(3.0), hy - self.s(2.0), hw2 + self.s(6.0), self.s(4.0), self.s(2.0), theme.colors.on_surface);
+        cy += sq_h + self.s(12.0);
+
+        // Preset swatches.
+        const PRESETS: [&str; 10] = [
+            "#B1C5FF", "#E0BBDD", "#B5CCBA", "#FFB4AB", "#FFD8E4",
+            "#C0C6DC", "#8D6D8C", "#6076AC", "#FFFFFF", "#000000",
+        ];
+        let sw = self.s(26.0);
+        let gap = self.s(8.0);
+        let mut sx = x;
+        for preset in PRESETS {
+            let color = maple_theme::Rgba::from_hex(preset).unwrap_or_default();
+            fill_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, color);
+            stroke_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, 1.0, theme.colors.outline_variant);
+            self.hits.push(Hit { x: sx, y: cy, w: sw, h: sw, action: Action::PickerPreset(preset.to_string()) });
+            sx += sw + gap;
+        }
+        cy + sw + self.s(12.0)
+    }
+
+    /// SV square: hue on the horizontal axis, lightness on the vertical.
+    fn draw_sv_square(&self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, h: f64) {
+        let pure = maple_theme::Rgba::from_hex(&hsv_to_hex(self.picker_h, 1.0, 1.0)).unwrap_or_default();
+        // Vertical black gradient on top of the pure hue.
+        let grad = pangocairo::cairo::LinearGradient::new(0.0, y, 0.0, y + h);
+        grad.add_color_stop_rgba(0.0, pure.r as f64, pure.g as f64, pure.b as f64, 1.0);
+        grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
+        cr.rectangle(x, y, w, h);
+        cr.set_source(&grad).ok();
+        cr.fill().ok();
+        // Horizontal white gradient.
+        let grad2 = pangocairo::cairo::LinearGradient::new(x, 0.0, x + w, 0.0);
+        grad2.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 1.0);
+        grad2.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+        cr.rectangle(x, y, w, h);
+        cr.set_source(&grad2).ok();
+        cr.fill().ok();
+        stroke_rounded(cr, x, y, w, h, 0.0, 1.0, theme.colors.outline_variant);
     }
 
     // -- widgets ------------------------------------------------------------
@@ -724,21 +1566,21 @@ impl Settings {
             theme.colors.on_layer1,
             1.0,
             x,
-            y + theme.px(6.0),
-            Some(w - theme.px(70.0)),
+            y + self.s(6.0),
+            Some(w - self.s(70.0)),
             true,
         );
-        let sw_w = theme.px(48.0);
-        let sw_h = theme.px(26.0);
+        let sw_w = self.s(48.0);
+        let sw_h = self.s(26.0);
         let sx = x + w - sw_w;
-        let sy = y + theme.px(2.0);
+        let sy = y + self.s(2.0);
         let bg = if value { theme.colors.primary } else { theme.colors.layer2_base };
         fill_rounded(cr, sx, sy, sw_w, sw_h, sw_h / 2.0, bg);
-        let knob = theme.px(20.0);
-        let kx = if value { sx + sw_w - knob - theme.px(3.0) } else { sx + theme.px(3.0) };
-        fill_rounded(cr, kx, sy + theme.px(3.0), knob, knob, knob / 2.0, theme.colors.on_primary);
+        let knob = self.s(20.0);
+        let kx = if value { sx + sw_w - knob - self.s(3.0) } else { sx + self.s(3.0) };
+        fill_rounded(cr, kx, sy + self.s(3.0), knob, knob, knob / 2.0, theme.colors.on_primary);
         self.hits.push(Hit { x: sx, y: sy, w: sw_w, h: sw_h, action });
-        y + theme.px(44.0)
+        y + self.s(44.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -764,7 +1606,7 @@ impl Settings {
             1.0,
             x,
             y,
-            Some(w - theme.px(80.0)),
+            Some(w - self.s(80.0)),
             true,
         );
         // Show the real value, not the normalized slider position: a scale of
@@ -787,20 +1629,20 @@ impl Settings {
             theme.colors.on_layer1,
             0.8,
             x + w - pw,
-            y + theme.px(2.0),
+            y + self.s(2.0),
             None,
             false,
         );
-        let track_y = y + theme.px(30.0);
-        let track_h = theme.px(8.0);
+        let track_y = y + self.s(30.0);
+        let track_h = self.s(8.0);
         fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, theme.colors.layer2_base);
         fill_rounded(cr, x, track_y, w * v as f64, track_h, track_h / 2.0, theme.colors.primary);
-        let knob = theme.px(18.0);
+        let knob = self.s(18.0);
         let kx = x + w * v as f64 - knob / 2.0;
         fill_rounded(cr, kx, track_y + track_h / 2.0 - knob / 2.0, knob, knob, knob / 2.0, theme.colors.primary);
         // Record the track geometry keyed by action so the drag maps correctly.
-        self.hits.push(Hit { x, y: track_y - theme.px(8.0), w, h: track_h + theme.px(16.0), action: action.clone() });
+        self.hits.push(Hit { x, y: track_y - self.s(8.0), w, h: track_h + self.s(16.0), action: action.clone() });
         self.tracks.insert(format!("{action:?}"), (x, w));
-        y + theme.px(62.0)
+        y + self.s(62.0)
     }
 }

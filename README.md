@@ -52,7 +52,7 @@ recibiría el estado inicial y la barra aparecería vacía.
 
 El supervisor (`maple-shell run`) arranca el bus, los 18 providers en hilos y
 los módulos residentes como procesos hijos. Los módulos on-demand
-(`settings`, `wifi`, `session`, `sidebar`, `media`, `region`) se lanzan al
+(`settings`, `wifi`, `session`, `sidebar`, `media`) se lanzan al
 pulsar su atajo y mueren al cerrarse: coste 0 MB mientras están ocultos.
 
 Un `flock` sobre `supervisor.lock` impide dos instancias (dos barras
@@ -72,7 +72,6 @@ superpuestas).
 | `session` | Bloquear, cerrar sesión, suspender, reiniciar, apagar |
 | `lock` | Pantalla de bloqueo con **autenticación PAM real** |
 | `polkit` | Diálogo de autenticación de privilegios |
-| `region` | Selector de región para capturas (grim + wl-copy) |
 | `corners` | Zonas activas invisibles en las esquinas |
 | `background` | Fondo de pantalla (hyprpaper/swaybg) |
 | `dock` | Dock inferior con apps fijadas e indicadores de ejecución |
@@ -144,9 +143,9 @@ legible aunque subas la transparencia.
 |---|---|
 | ![Polkit](docs/screenshots/polkit.png) | ![Lock](docs/screenshots/lock.png) |
 
-| Overview con ventanas reales | Selector de región |
+| Overview con ventanas reales | Pantalla de bloqueo |
 |---|---|
-| ![Overview](docs/screenshots/overview.png) | ![Región](docs/screenshots/region.png) |
+| ![Overview](docs/screenshots/overview.png) | ![Lock](docs/screenshots/lock.png) |
 
 ## Instalación
 
@@ -193,7 +192,6 @@ maple-shell toggle-wifi
 maple-shell toggle-session
 maple-shell toggle-sidebar
 maple-shell toggle-media
-maple-shell toggle-region
 
 maple-shell update check        # compara hashes: ¿qué cambió?
 maple-shell update apply        # descarga y hace swap atómico
@@ -268,6 +266,9 @@ propagación al tema).
 - `dock` usa la inicial de la app como icono: no carga `.desktop`/PNG todavía.
 - `wallpaper` lista fondos pero no genera miniaturas.
 - `polkit` muestra el diálogo pero delega la autenticación al agente del sistema.
+- Las capturas de pantalla usan el script existente `~/.local/bin/screenshot`
+  (slurp + grim + wl-copy). maple-shell **no** incluye su propio selector:
+  duplicar ese atajo rompía `SUPER + SHIFT + S`.
 
 ## Licencia
 

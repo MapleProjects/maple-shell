@@ -219,19 +219,47 @@ impl Module for Bar {
         let mut y = theme.px(16.0);
         let ws_button = theme.px(28.0);
         let shown = self.config.workspaces.shown.max(1) as usize;
-        let ws_list: Vec<Workspace> = if self.state.workspaces.is_empty() {
-            (1..=shown as i64)
-                .map(|id| Workspace {
-                    id,
-                    name: id.to_string(),
-                    active: id == 1,
-                    windows: 0,
-                    classes: Vec::new(),
-                })
-                .collect()
+
+        // Workspaces are grouped in blocks of `shown` (1-5, 6-10, ...) and the
+        // group in view follows the active workspace. Taking the first `shown`
+        // entries left the bar stuck on 1-5 when the user moved to 6 or 7.
+        let all_ids: Vec<i64> = if self.state.workspaces.is_empty() {
+            (1..=shown as i64).collect()
         } else {
-            self.state.workspaces.clone()
+            let mut ids: Vec<i64> = self.state
+                .workspaces
+                .iter()
+                .filter(|w| w.id > 0)
+                .map(|w| w.id)
+                .collect();
+            ids.sort_unstable();
+            ids
         };
+
+        // Block that contains the active workspace.
+        let group = ((self.state.active_workspace.max(1) - 1) / shown as i64) as i64;
+        let first = group * shown as i64 + 1;
+        let last = first + shown as i64 - 1;
+
+        // Always render exactly `shown` slots so the bar height is stable,
+        // filling the gaps of the block whether or not they exist yet.
+        let ws_list: Vec<Workspace> = (first..=last)
+            .map(|id| {
+                self.state
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == id)
+                    .cloned()
+                    .unwrap_or(Workspace {
+                        id,
+                        name: id.to_string(),
+                        active: false,
+                        windows: 0,
+                        classes: Vec::new(),
+                    })
+            })
+            .collect();
+        let _ = all_ids;
 
         self.ws_hits.clear();
         for ws in ws_list.iter().take(shown) {
@@ -326,6 +354,32 @@ impl Module for Bar {
                 );
             }
             y += ws_button;
+        }
+
+        // Block indicator (1-5 / 6-10 / …) so the user knows the bar is
+        // showing a later workspace group.
+        if last > shown as i64 {
+            let label = format!("{first}-{last}");
+            let (lw, _lh) = measure_text(
+                &label,
+                &theme.fonts.family.numbers,
+                smallest,
+                pango::Weight::Medium,
+            );
+            draw_text(
+                cr,
+                &label,
+                &theme.fonts.family.numbers,
+                smallest,
+                pango::Weight::Medium,
+                icon_color,
+                0.5,
+                cx - lw / 2.0,
+                y + theme.px(2.0),
+                None,
+                false,
+            );
+            y += theme.px(16.0);
         }
 
         // ============================================================

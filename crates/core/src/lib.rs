@@ -114,6 +114,8 @@ pub enum ModuleEvent {
     PointerRelease(u32, f64, f64),
     /// Pointer left the surface.
     PointerLeave,
+    /// Scroll wheel: positive = up, negative = down.
+    Scroll(f64),
     /// A message arrived from the IPC bus.
     Bus(maple_ipc::Message),
     /// The theme changed (config reload); rebuild tokens and redraw.
@@ -392,7 +394,10 @@ impl LayerApp {
             return;
         };
 
-        let full_clear = surf.full_clear;
+        // Always clear: wl_shm pool buffers are recycled, so a new buffer may
+        // still contain the previous frame's pixels. Clearing only on the
+        // first frame caused visible artifacts (ghost glyphs, torn edges).
+        let full_clear = true;
         surf.full_clear = false;
 
         {
@@ -707,7 +712,14 @@ impl PointerHandler for LayerApp {
                     );
                     self.apply_flow(flow);
                 }
-                PointerEventKind::Axis { .. } => {}
+                PointerEventKind::Axis { vertical, .. } => {
+                    // Wayland axis is in surface units; positive = down.
+                    let delta = -vertical.absolute;
+                    if delta != 0.0 {
+                        let flow = self.module.event(ModuleEvent::Scroll(delta), &self.theme);
+                        self.apply_flow(flow);
+                    }
+                }
             }
         }
     }

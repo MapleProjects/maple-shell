@@ -44,6 +44,14 @@ pub struct Personalization {
     /// Master UI scale. Multiplies sizes, fonts and rounding together so a
     /// single slider rescales the whole shell without breaking the layout.
     pub ui_scale: f32,
+    /// When true a single transparency slider drives every component. When
+    /// false each component uses its own `components[name].transparency`.
+    pub transparency_global: bool,
+    /// When true a single accent colour drives every component. When false
+    /// each component uses its own `components[name].accent`.
+    pub accent_global: bool,
+    /// Per-component overrides, keyed by component name (see [`COMPONENTS`]).
+    pub components: HashMap<String, ComponentOverride>,
 }
 
 impl Default for Personalization {
@@ -61,6 +69,9 @@ impl Default for Personalization {
             // Must be 1.0: a derived Default would give 0.0, which clamps to
             // 0.5 and renders the whole shell at half scale.
             ui_scale: 1.0,
+            transparency_global: true,
+            accent_global: true,
+            components: HashMap::new(),
         }
     }
 }
@@ -144,6 +155,46 @@ impl Default for AnimationConfig {
     }
 }
 
+/// Per-component customization. Every field is optional: `None` means "inherit
+/// from the global value", so the user can keep transparency global until they
+/// flip the switch and then tune one component at a time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComponentOverride {
+    /// Layout scale for this component only (0.5..=2.0).
+    pub scale: Option<f32>,
+    /// Background transparency for this component only (0..=1).
+    pub transparency: Option<f32>,
+    /// Accent colour (`#RRGGBB`) for this component only.
+    pub accent: Option<String>,
+    /// Whether the component is shown at all.
+    pub enabled: Option<bool>,
+}
+
+impl ComponentOverride {
+    /// True when the component inherits everything from the globals.
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none()
+            && self.transparency.is_none()
+            && self.accent.is_none()
+            && self.enabled.is_none()
+    }
+}
+
+/// The components that can be customized independently.
+pub const COMPONENTS: [&str; 10] = [
+    "bar",
+    "dock",
+    "notifications",
+    "osd",
+    "overview",
+    "lock",
+    "wallpaper",
+    "sidebar",
+    "media",
+    "settings",
+];
+
 /// Fully resolved theme handed to every module.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Theme {
@@ -157,6 +208,21 @@ pub struct Theme {
     pub darkmode: bool,
     /// Master UI scale actually applied (clamped 0.5..=2.0).
     pub ui_scale: f32,
+    /// Resolved per-component customization (scale, transparency, accent).
+    /// A component with no override inherits the global values.
+    pub components: HashMap<String, ResolvedComponent>,
+}
+
+/// A component's effective customization after merging global + override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedComponent {
+    /// Effective layout scale (global `ui_scale` × the component's own).
+    pub scale: f32,
+    /// Effective background transparency 0..=1.
+    pub transparency: f32,
+    /// Effective accent colour.
+    pub accent: Rgba,
+    pub enabled: bool,
 }
 
 impl Default for Theme {
@@ -250,6 +316,36 @@ impl Theme {
             Animation::default().scaled(0.0)
         };
 
+        // Resolve every component: global switch on -> inherit the global
+        // value; off -> use the component's own override when present.
+        let mut components = HashMap::new();
+        for name in COMPONENTS {
+            let ov = p.components.get(name).cloned().unwrap_or_default();
+            let scale = ui_scale * ov.scale.unwrap_or(1.0).clamp(0.5, 2.0);
+            let transparency = if p.transparency_global {
+                content_t
+            } else {
+                ov.transparency.unwrap_or(content_t)
+            };
+            let accent = if p.accent_global {
+                palette.primary
+            } else {
+                ov.accent
+                    .as_deref()
+                    .and_then(Rgba::from_hex)
+                    .unwrap_or(palette.primary)
+            };
+            components.insert(
+                name.to_string(),
+                ResolvedComponent {
+                    scale: scale.clamp(0.5, 2.0),
+                    transparency,
+                    accent,
+                    enabled: ov.enabled.unwrap_or(true),
+                },
+            );
+        }
+
         Theme {
             palette,
             colors,
@@ -260,7 +356,42 @@ impl Theme {
             transparency: p.transparency.clone(),
             darkmode,
             ui_scale,
+            components,
         }
+    }
+
+    /// Effective scale for a component (falls back to the master scale).
+    pub fn component_scale(&self, name: &str) -> f32 {
+        self.components
+            .get(name)
+            .map(|c| c.scale)
+            .unwrap_or(self.ui_scale)
+    }
+
+    /// Scale a design pixel for a specific component.
+    pub fn px_for(&self, name: &str, v: f64) -> f64 {
+        v * self.component_scale(name) as f64
+    }
+
+    /// Effective accent colour for a component.
+    pub fn accent_for(&self, name: &str) -> Rgba {
+        self.components
+            .get(name)
+            .map(|c| c.accent)
+            .unwrap_or(self.palette.primary)
+    }
+
+    /// Effective background transparency for a component.
+    pub fn transparency_for(&self, name: &str) -> f32 {
+        self.components
+            .get(name)
+            .map(|c| c.transparency)
+            .unwrap_or(self.transparency.effective_content())
+    }
+
+    /// Whether a component is enabled.
+    pub fn enabled_for(&self, name: &str) -> bool {
+        self.components.get(name).map(|c| c.enabled).unwrap_or(true)
     }
 
     /// Scale a raw pixel constant by the master UI scale. Modules use this for
@@ -338,6 +469,56 @@ mod tests {
         let t = Theme::from_personalization(&p);
         assert!((t.palette.primary.r - 1.0).abs() < 1e-6);
         assert!(t.palette.primary.g < 1e-6);
+    }
+
+    #[test]
+    fn component_inherits_globals_when_switches_are_on() {
+        let mut p = Personalization::default();
+        p.transparency_global = true;
+        p.accent_global = true;
+        p.transparency.content_transparency = 0.8;
+        let t = Theme::from_personalization(&p);
+        let bar = t.components.get("bar").expect("bar resolved");
+        assert!((bar.transparency - 0.8).abs() < 1e-5);
+        assert_eq!(bar.accent, t.palette.primary);
+        assert!((bar.scale - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn component_override_applies_when_global_switch_is_off() {
+        let mut p = Personalization::default();
+        p.transparency_global = false;
+        p.accent_global = false;
+        p.components.insert(
+            "bar".into(),
+            ComponentOverride {
+                scale: Some(1.5),
+                transparency: Some(0.2),
+                accent: Some("#FF0000".into()),
+                enabled: Some(true),
+            },
+        );
+        let t = Theme::from_personalization(&p);
+        let bar = t.components.get("bar").unwrap();
+        assert!((bar.scale - 1.5).abs() < 1e-5, "own scale");
+        assert!((bar.transparency - 0.2).abs() < 1e-5, "own transparency");
+        assert!((bar.accent.r - 1.0).abs() < 1e-5, "own accent");
+        // A component without overrides keeps the global accent.
+        let osd = t.components.get("osd").unwrap();
+        assert_eq!(osd.accent, t.palette.primary);
+    }
+
+    #[test]
+    fn component_scale_multiplies_the_master_scale() {
+        let mut p = Personalization::default();
+        p.ui_scale = 2.0;
+        p.components.insert(
+            "dock".into(),
+            ComponentOverride { scale: Some(1.5), ..Default::default() },
+        );
+        let t = Theme::from_personalization(&p);
+        // 2.0 master x 1.5 own = 3.0, clamped to 2.0.
+        assert!((t.component_scale("dock") - 2.0).abs() < 1e-5);
     }
 
     #[test]

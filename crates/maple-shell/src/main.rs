@@ -39,7 +39,6 @@ fn main() -> Result<()> {
         "sidebar" => run_module("sidebar"),
         "media" => run_module("media"),
         "polkit" => run_module("polkit"),
-        "region" => run_module("region"),
         "corners" => run_module("corners"),
         "background" => run_module("background"),
         "toggle-settings" => toggle_module("settings"),
@@ -47,7 +46,6 @@ fn main() -> Result<()> {
         "toggle-session" => toggle_module("session"),
         "toggle-sidebar" => toggle_module("sidebar"),
         "toggle-media" => toggle_module("media"),
-        "toggle-region" => toggle_module("region"),
         "update" => {
             let action = args.get(1).map(|s| s.as_str()).unwrap_or("check");
             update_cmd(action, &args)
@@ -136,11 +134,6 @@ fn run_module(name: &str) -> Result<()> {
         "polkit" => LayerApp::run(
             maple_modules::polkit::spec(),
             Box::new(maple_modules::polkit::Polkit::new()),
-            theme,
-        ),
-        "region" => LayerApp::run(
-            maple_modules::region::spec(),
-            Box::new(maple_modules::region::RegionSelector::new()),
             theme,
         ),
         "corners" => LayerApp::run(
