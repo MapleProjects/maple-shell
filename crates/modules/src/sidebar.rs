@@ -71,6 +71,10 @@ pub struct Sidebar {
     theme: Theme,
     /// Notification history read from the notifications module's state file.
     notifications: Vec<NotifEntry>,
+    /// Index of the quick toggle under the pointer.
+    hovered: Option<usize>,
+    /// Rects of the quick toggles recorded during draw.
+    toggle_rects: Vec<(f64, f64, f64, f64)>,
     /// Pomodoro timer state.
     pomodoro_running: bool,
     pomodoro_left: u32,
@@ -116,6 +120,8 @@ impl Sidebar {
             dragging: None,
             theme: Theme::default(),
             notifications: load_notifications(),
+            hovered: None,
+            toggle_rects: Vec::new(),
             pomodoro_running: false,
             pomodoro_left: 25 * 60,
         }
@@ -142,6 +148,7 @@ impl Module for Sidebar {
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         self.hits.clear();
+        self.toggle_rects.clear();
         let w = size.width as f64;
         let h = size.height as f64;
         let margin = theme.sizes.hyprland_gaps_out as f64;
@@ -217,8 +224,27 @@ impl Module for Sidebar {
             let row = i / cols;
             let tx = inner_x + col as f64 * (tile_w + gap);
             let ty = y + row as f64 * (tile_h + gap);
-            let bg = if *on { theme.colors.primary_container } else { theme.colors.layer1 };
+            let hovered = self.hovered == Some(i);
+            let bg = if *on {
+                theme.colors.primary_container
+            } else if hovered {
+                theme.colors.layer2_hover
+            } else {
+                theme.colors.layer1
+            };
             fill_rounded(cr, tx, ty, tile_w, tile_h, theme.rounding.normal as f64, bg);
+            if hovered {
+                stroke_rounded(
+                    cr,
+                    tx,
+                    ty,
+                    tile_w,
+                    tile_h,
+                    theme.rounding.normal as f64,
+                    1.5,
+                    theme.colors.primary,
+                );
+            }
             let fg = if *on { theme.colors.on_primary_container } else { theme.colors.on_layer1 };
             draw_icon(cr, theme, icon, 22.0, fg, 1.0, tx + 26.0, ty + 24.0);
             draw_text(
@@ -235,6 +261,7 @@ impl Module for Sidebar {
                 true,
             );
             self.hits.push(Hit { x: tx, y: ty, w: tile_w, h: tile_h, action: action.clone() });
+            self.toggle_rects.push((tx, ty, tile_w, tile_h));
         }
         y += 2.0 * (tile_h + gap) + 6.0;
 
@@ -471,7 +498,16 @@ impl Module for Sidebar {
                 }
                 Flow::Idle
             }
-            ModuleEvent::PointerMove(x, _y) => {
+            ModuleEvent::PointerMove(x, y) => {
+                // Hover highlight on the quick toggles.
+                let hit = self
+                    .toggle_rects
+                    .iter()
+                    .position(|(tx, ty, tw, th)| x >= *tx && x <= tx + tw && y >= *ty && y <= ty + th);
+                if hit != self.hovered {
+                    self.hovered = hit;
+                    return Flow::Redraw;
+                }
                 if let Some(action) = self.dragging.clone() {
                     let margin = 5.0;
                     let pad = 10.0;
