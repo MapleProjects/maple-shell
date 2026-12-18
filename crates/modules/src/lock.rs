@@ -48,8 +48,10 @@ impl Module for Lock {
         let w = size.width as f64;
         let h = size.height as f64;
 
-        // Full-screen scrim.
-        fill_rounded(cr, 0.0, 0.0, w, h, 0.0, theme.colors.scrim);
+        // Opaque backdrop: a lock screen must hide the desktop completely.
+        // `scrim` is only ~50% opaque by design (it is meant for popups), so
+        // using it here left the wallpaper fully readable behind the lock.
+        fill_rounded(cr, 0.0, 0.0, w, h, 0.0, theme.palette.background);
 
         // Clock centered.
         let (cw, ch) = maple_core::render::measure_text(
@@ -64,7 +66,7 @@ impl Module for Lock {
             &theme.fonts.family.title,
             theme.fonts.size.hugeass as f64,
             pango::Weight::Bold,
-            theme.colors.on_layer0,
+            theme.colors.on_surface,
             1.0,
             (w - cw) / 2.0,
             h * 0.3 - ch / 2.0,
@@ -77,7 +79,7 @@ impl Module for Lock {
         let field_h = 48.0;
         let fx = (w - field_w) / 2.0;
         let fy = h * 0.55;
-        fill_rounded(cr, fx, fy, field_w, field_h, theme.rounding.normal as f64, theme.colors.layer2);
+        fill_rounded(cr, fx, fy, field_w, field_h, theme.rounding.normal as f64, theme.colors.layer2_base);
         let masked: String = "•".repeat(self.password.chars().count());
         draw_text(
             cr,

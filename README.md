@@ -134,6 +134,20 @@ publica `theme.changed` en el bus, así que todos los módulos repintan al
 instante. El panel no oscurece la pantalla y es opaco para seguir siendo
 legible aunque subas la transparencia.
 
+## Capturas
+
+| Menú WiFi | Menú de sesión |
+|---|---|
+| ![WiFi](docs/screenshots/wifi.png) | ![Sesión](docs/screenshots/session.png) |
+
+| Autenticación polkit | Pantalla de bloqueo |
+|---|---|
+| ![Polkit](docs/screenshots/polkit.png) | ![Lock](docs/screenshots/lock.png) |
+
+| Overview con ventanas reales | Selector de región |
+|---|---|
+| ![Overview](docs/screenshots/overview.png) | ![Región](docs/screenshots/region.png) |
+
 ## Instalación
 
 ```bash
