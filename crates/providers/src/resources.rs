@@ -56,6 +56,58 @@ fn read_battery() -> Option<(u8, bool)> {
     None
 }
 
+/// Swap usage in kB: (total, used).
+fn read_swap() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("SwapTotal:") {
+            total = rest.split_whitespace().next()?.parse().ok()?;
+        } else if let Some(rest) = line.strip_prefix("SwapFree:") {
+            free = rest.split_whitespace().next()?.parse().ok()?;
+        }
+    }
+    Some((total, total.saturating_sub(free)))
+}
+
+/// Root filesystem usage as a percentage.
+fn read_disk() -> Option<f64> {
+    let out = std::process::Command::new("df").args(["-B1", "/"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let total: f64 = parts.get(1)?.parse().ok()?;
+    let used: f64 = parts.get(2)?.parse().ok()?;
+    if total <= 0.0 {
+        return None;
+    }
+    Some(used / total * 100.0)
+}
+
+/// CPU temperature in °C from the hwmon sensors.
+fn read_cpu_temp() -> Option<f64> {
+    let base = std::path::Path::new("/sys/class/hwmon");
+    for entry in std::fs::read_dir(base).ok()?.flatten() {
+        let path = entry.path();
+        let name = std::fs::read_to_string(path.join("name")).unwrap_or_default();
+        if !name.trim().contains("coretemp") && !name.trim().contains("k10temp") && !name.trim().contains("cpu") {
+            continue;
+        }
+        for i in 1..=8 {
+            let f = path.join(format!("temp{i}_input"));
+            if let Ok(v) = std::fs::read_to_string(&f) {
+                if let Ok(milli) = v.trim().parse::<f64>() {
+                    if milli > 0.0 {
+                        return Some(milli / 1000.0);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn run() {
     let mut client: Option<Client> = Client::connect_default().ok();
     let mut prev = read_cpu_times();
@@ -73,6 +125,9 @@ pub fn run() {
         prev = cur;
 
         let (mem_total, mem_used) = read_memory().unwrap_or((0, 0));
+        let swap = read_swap().unwrap_or((0, 0));
+        let disk = read_disk().unwrap_or(0.0);
+        let temp = read_cpu_temp();
         let mem_percent = if mem_total > 0 {
             mem_used as f64 / mem_total as f64 * 100.0
         } else {
@@ -90,6 +145,15 @@ pub fn run() {
                 "mem_percent": mem_percent,
                 "battery_percent": battery.map(|b| b.0),
                 "battery_charging": battery.map(|b| b.1),
+                "swap_total_kb": swap.0,
+                "swap_used_kb": swap.1,
+                "swap_percent": if swap.0 > 0 {
+                    swap.1 as f64 / swap.0 as f64 * 100.0
+                } else {
+                    0.0
+                },
+                "disk_percent": disk,
+                "cpu_temp": temp,
             }),
         );
     }

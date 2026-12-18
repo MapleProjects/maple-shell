@@ -171,6 +171,25 @@ impl Category {
     fn pages(self) -> Vec<Page> {
         Page::ALL.iter().copied().filter(|p| p.category() == self).collect()
     }
+
+    fn description(self) -> &'static str {
+        match self {
+            Category::Appearance => "Colores, transparencia, escala y fondo",
+            Category::Interface => "Barra, paneles y sus componentes",
+            Category::System => "Notificaciones, energía y conexiones",
+            Category::Advanced => "Compositor, actualizaciones e información",
+        }
+    }
+
+    fn color(self) -> &'static str {
+        // Icon tint per category, Android style.
+        match self {
+            Category::Appearance => "primary",
+            Category::Interface => "secondary",
+            Category::System => "tertiary",
+            Category::Advanced => "outline",
+        }
+    }
 }
 
 /// A clickable region registered during draw, resolved on pointer press.
@@ -187,6 +206,10 @@ struct Hit {
 #[allow(dead_code)]
 enum Action {
     SelectPage(Page),
+    /// Open a category (shows its pages on the right).
+    SelectCategory(Category),
+    /// Go back to the category list.
+    BackToCategories,
     // Personalización
     ToggleTransparency,
     ToggleAutomatic,
@@ -243,6 +266,8 @@ pub struct Settings {
     /// UI scale captured when the panel opened; the layout is built from this,
     /// not from the live value, so sliders keep their position while dragging.
     frozen_ui_scale: f64,
+    /// Font scale captured at open, with a minimum so text stays readable.
+    frozen_font_scale: f64,
     /// Token key currently open in the colour picker (`None` = closed).
     picker_key: Option<String>,
     /// Hue 0..360 and saturation/value 0..1 of the picker.
@@ -259,6 +284,8 @@ pub struct Settings {
     picker_sv: Option<(f64, f64, f64, f64)>,
     picker_hue: Option<(f64, f64, f64, f64)>,
     page: Page,
+    /// Category currently open. `None` shows the category list (level 1).
+    open_category: Option<Category>,
     hits: Vec<Hit>,
     dragging: Option<Action>,
     status: String,
@@ -272,10 +299,12 @@ impl Settings {
         let config = maple_config::Config::load().unwrap_or_default();
         let theme = config.theme();
         let frozen_ui_scale = theme.ui_scale as f64;
+        let frozen_font_scale = (theme.fonts.scale as f64).clamp(0.85, 1.6);
         Settings {
             config,
             theme,
             frozen_ui_scale,
+            frozen_font_scale,
             scroll: 0.0,
             max_scroll: 0.0,
             content_used: 0.0,
@@ -286,6 +315,7 @@ impl Settings {
             picker_sv: None,
             picker_hue: None,
             page: Page::Personalization,
+            open_category: None,
             hits: Vec::new(),
             dragging: None,
             status: String::new(),
@@ -331,6 +361,13 @@ impl Settings {
     /// Resolve a design pixel against the frozen geometry. Using the live
     /// `self.s()` here made the panel shift while a scale slider was being
     /// dragged, which desynced the track from the cursor.
+    /// Font size for the panel, with a legibility floor. `fonts.scale` can be
+    /// as low as 0.6 (caelestia default), which makes `smallest` ~6px and
+    /// unreadable; clamp so every label in settings stays legible.
+    fn fs(&self, v: f32) -> f64 {
+        (v as f64 * self.frozen_font_scale).max(11.0)
+    }
+
     /// Resolve a design pixel against the frozen UI scale.
     ///
     /// Only `ui_scale` participates: `fonts.scale` (0.6 in configs imported
@@ -498,8 +535,22 @@ impl Module for Settings {
         // NO scrim: the desktop stays visible around the panel.
 
         // Panel.
+        // Width is fixed; height adapts to the content of the current level so
+        // the card never leaves a large empty area at the bottom.
+        let rows = match self.open_category {
+            None => Category::ALL.len(),
+            Some(c) => c.pages().len() + 1,
+        };
+        let row_h = match self.open_category {
+            None => self.s(66.0),
+            Some(_) => self.s(48.0),
+        };
+        let header_h = self.s(64.0);
+        let footer_h = self.s(64.0);
+        let gaps = rows as f64 * self.s(8.0);
+        let wanted_h = header_h + footer_h + rows as f64 * row_h + gaps + self.s(24.0);
         let panel_w = self.s(980.0).min(w - self.s(80.0));
-        let panel_h = self.s(660.0).min(h - self.s(80.0));
+        let panel_h = wanted_h.min(h - self.s(80.0));
         let px = (w - panel_w) / 2.0;
         let py = (h - panel_h) / 2.0;
         let radius = theme.rounding.large as f64;
@@ -511,7 +562,7 @@ impl Module for Settings {
             cr,
             "Configuración del sistema",
             &theme.fonts.family.title,
-            theme.fonts.size.huge as f64,
+            self.fs(theme.fonts.size.huge),
             pango::Weight::Bold,
             theme.colors.on_layer1,
             1.0,
@@ -526,71 +577,122 @@ impl Module for Settings {
         draw_icon(cr, theme, "close", self.s(18.0), theme.colors.on_layer2, 1.0, close_x + self.s(14.0), close_y + self.s(14.0));
         self.hits.push(Hit { x: close_x, y: close_y, w: self.s(28.0), h: self.s(28.0), action: Action::Close });
 
-        // Left navigation rail, grouped like Android Settings: a category
-        // header followed by its pages.
-        let nav_w = self.s(224.0);
+        // Two-level navigation, like Android Settings:
+        //   level 1 -> the category list (big rows, one per group)
+        //   level 2 -> the pages of the open category, on the right
+        let nav_w = self.s(300.0);
         let nav_x = px + self.s(12.0);
         let mut nav_y = py + self.s(64.0);
-        for category in Category::ALL {
-            // Category header (small caps label + icon).
-            draw_icon(
-                cr,
-                theme,
-                category.icon(),
-                self.s(13.0),
-                theme.colors.on_layer1,
-                0.55,
-                nav_x + self.s(12.0),
-                nav_y + self.s(8.0),
-            );
-            draw_text(
-                cr,
-                &category.label().to_uppercase(),
-                &theme.fonts.family.main,
-                theme.fonts.size.smallest as f64,
-                pango::Weight::Bold,
-                theme.colors.on_layer1,
-                0.55,
-                nav_x + self.s(24.0),
-                nav_y,
-                Some(nav_w - self.s(30.0)),
-                true,
-            );
-            nav_y += self.s(20.0);
 
-            for page in category.pages() {
-                let selected = page == self.page;
-                let row_h = self.s(36.0);
-                let bg = if selected {
-                    theme.colors.primary_container
-                } else {
-                    theme.colors.layer1_base
-                };
-                fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.small as f64, bg);
-                let fg = if selected {
-                    theme.colors.on_primary_container
-                } else {
-                    theme.colors.on_layer1
-                };
-                draw_icon(
+        match self.open_category {
+            None => {
+                // Level 1: category cards, stretched to fill the rail so the
+                // panel has no dead space at the bottom.
+                let avail = panel_h - self.s(64.0) - self.s(20.0);
+                let row_h = ((avail - self.s(8.0) * (Category::ALL.len() as f64 - 1.0))
+                    / Category::ALL.len() as f64)
+                    .clamp(self.s(56.0), self.s(96.0));
+                for category in Category::ALL {
+                    fill_rounded(
+                        cr,
+                        nav_x,
+                        nav_y,
+                        nav_w,
+                        row_h,
+                        theme.rounding.normal as f64,
+                        theme.colors.layer1_base,
+                    );
+                    // Coloured icon disc.
+                    let disc = self.s(38.0);
+                    let tx = nav_x + self.s(14.0);
+                    let ty = nav_y + (row_h - disc) / 2.0;
+                    fill_rounded(
+                        cr,
+                        tx,
+                        ty,
+                        disc,
+                        disc,
+                        disc / 2.0,
+                        theme.colors.by_name(category.color()).transparentize(0.75),
+                    );
+                    draw_icon(
+                        cr,
+                        theme,
+                        category.icon(),
+                        self.s(20.0),
+                        theme.colors.by_name(category.color()),
+                        1.0,
+                        tx + disc / 2.0,
+                        ty + disc / 2.0,
+                    );
+                    draw_text(
+                        cr,
+                        category.label(),
+                        &theme.fonts.family.title,
+                        self.fs(theme.fonts.size.normal),
+                        pango::Weight::Semibold,
+                        theme.colors.on_layer1,
+                        1.0,
+                        nav_x + self.s(62.0),
+                        nav_y + self.s(12.0),
+                        Some(nav_w - self.s(90.0)),
+                        true,
+                    );
+                    draw_text(
+                        cr,
+                        category.description(),
+                        &theme.fonts.family.main,
+                        self.fs(theme.fonts.size.smallest),
+                        pango::Weight::Normal,
+                        theme.colors.on_layer1,
+                        0.6,
+                        nav_x + self.s(62.0),
+                        nav_y + self.s(34.0),
+                        Some(nav_w - self.s(90.0)),
+                        true,
+                    );
+                    draw_icon(
+                        cr,
+                        theme,
+                        "chevron_right",
+                        self.s(18.0),
+                        theme.colors.on_layer1,
+                        0.4,
+                        nav_x + nav_w - self.s(20.0),
+                        nav_y + row_h / 2.0,
+                    );
+                    self.hits.push(Hit {
+                        x: nav_x,
+                        y: nav_y,
+                        w: nav_w,
+                        h: row_h,
+                        action: Action::SelectCategory(category),
+                    });
+                    nav_y += row_h + self.s(8.0);
+                }
+            }
+            Some(category) => {
+                // Level 2: back button + the category's pages as big rows.
+                let back_h = self.s(36.0);
+                fill_rounded(
                     cr,
-                    theme,
-                    page.icon(),
-                    self.s(17.0),
-                    fg,
-                    1.0,
-                    nav_x + self.s(20.0),
-                    nav_y + row_h / 2.0,
+                    nav_x,
+                    nav_y,
+                    nav_w,
+                    back_h,
+                    theme.rounding.small as f64,
+                    theme.colors.layer1_base,
                 );
+                draw_icon(cr, theme, "arrow_back", self.s(17.0), theme.colors.primary, 1.0, nav_x + self.s(18.0), nav_y + back_h / 2.0);
                 draw_text(
                     cr,
-                    page.label(),
+                    "Todas las categorías",
                     &theme.fonts.family.main,
-                    theme.fonts.size.small as f64,
-                    if selected { pango::Weight::Semibold } else { pango::Weight::Normal },
-                    fg,
+                    self.fs(theme.fonts.size.small),
+                    pango::Weight::Medium,
+                    theme.colors.primary,
                     1.0,
-                    nav_x + self.s(38.0),
+                    nav_x + self.s(34.0),
                     nav_y + self.s(9.0),
                     Some(nav_w - self.s(46.0)),
                     true,
@@ -599,12 +701,91 @@ impl Module for Settings {
                     x: nav_x,
                     y: nav_y,
                     w: nav_w,
-                    h: row_h,
-                    action: Action::SelectPage(page),
+                    h: back_h,
+                    action: Action::BackToCategories,
                 });
-                nav_y += row_h + self.s(2.0);
+                nav_y += back_h + self.s(12.0);
+
+                // Category title.
+                draw_text(
+                    cr,
+                    &category.label().to_uppercase(),
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.smallest),
+                    pango::Weight::Bold,
+                    theme.colors.on_layer1,
+                    0.5,
+                    nav_x + self.s(6.0),
+                    nav_y,
+                    Some(nav_w - self.s(12.0)),
+                    true,
+                );
+                nav_y += self.s(18.0);
+
+                let n = category.pages().len().max(1);
+                let avail = panel_h - self.s(64.0) - back_h - self.s(30.0);
+                let row_h = ((avail - self.s(4.0) * (n as f64 - 1.0)) / n as f64)
+                    .clamp(self.s(44.0), self.s(72.0));
+                for page in category.pages() {
+                    let selected = page == self.page;
+                    let bg = if selected {
+                        theme.colors.primary_container
+                    } else {
+                        theme.colors.layer1_base
+                    };
+                    fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.normal as f64, bg);
+                    let fg = if selected {
+                        theme.colors.on_primary_container
+                    } else {
+                        theme.colors.on_layer1
+                    };
+                    draw_icon(
+                        cr,
+                        theme,
+                        page.icon(),
+                        self.s(19.0),
+                        fg,
+                        1.0,
+                        nav_x + self.s(24.0),
+                        nav_y + row_h / 2.0,
+                    );
+                    draw_text(
+                        cr,
+                        page.label(),
+                        &theme.fonts.family.main,
+                        self.fs(theme.fonts.size.normal),
+                        if selected { pango::Weight::Semibold } else { pango::Weight::Medium },
+                        fg,
+                        1.0,
+                        nav_x + self.s(44.0),
+                        nav_y + self.s(8.0),
+                        Some(nav_w - self.s(56.0)),
+                        true,
+                    );
+                    // One-line hint under the title.
+                    draw_text(
+                        cr,
+                        page.description(),
+                        &theme.fonts.family.main,
+                        self.fs(theme.fonts.size.smallest),
+                        pango::Weight::Normal,
+                        fg,
+                        0.55,
+                        nav_x + self.s(44.0),
+                        nav_y + self.s(26.0),
+                        Some(nav_w - self.s(56.0)),
+                        true,
+                    );
+                    self.hits.push(Hit {
+                        x: nav_x,
+                        y: nav_y,
+                        w: nav_w,
+                        h: row_h,
+                        action: Action::SelectPage(page),
+                    });
+                    nav_y += row_h + self.s(4.0);
+                }
             }
-            nav_y += self.s(10.0);
         }
 
         // Content area: clipped and scrolled so scaled content never bleeds
@@ -619,9 +800,8 @@ impl Module for Settings {
         cr.rectangle(cx - self.s(8.0), content_top, cw + self.s(16.0), content_h);
         cr.clip();
 
-        // Page title + description, Android style: the description explains
-        // what the page controls before the first setting.
-        {
+        // Page title + description (only when a category is open).
+        if self.open_category.is_some() {
             cr.save().ok();
             cr.rectangle(cx - self.s(8.0), content_top, cw + self.s(16.0), content_h);
             cr.clip();
@@ -629,7 +809,7 @@ impl Module for Settings {
                 cr,
                 self.page.label(),
                 &theme.fonts.family.title,
-                theme.fonts.size.larger as f64,
+                self.fs(theme.fonts.size.larger),
                 pango::Weight::Semibold,
                 theme.colors.on_layer1,
                 1.0,
@@ -642,7 +822,7 @@ impl Module for Settings {
                 cr,
                 self.page.description(),
                 &theme.fonts.family.main,
-                theme.fonts.size.small as f64,
+                self.fs(theme.fonts.size.small),
                 pango::Weight::Normal,
                 theme.colors.on_layer1,
                 0.6,
@@ -658,7 +838,82 @@ impl Module for Settings {
         self.scroll = self.scroll.min(self.max_scroll).max(0.0);
         let mut cy = content_top - self.scroll + self.s(56.0);
 
-        match self.page {
+        if self.open_category.is_none() {
+            // Level 1: a short welcome on the right instead of a settings page.
+            cr.restore().ok();
+            let wy = content_top + self.s(8.0);
+            draw_text(
+                cr,
+                "Configuración del sistema",
+                &theme.fonts.family.title,
+                self.fs(theme.fonts.size.huge),
+                pango::Weight::Bold,
+                theme.colors.on_layer1,
+                1.0,
+                cx,
+                wy,
+                Some(cw),
+                true,
+            );
+            draw_text(
+                cr,
+                "Elige una categoría de la izquierda para ver sus opciones.",
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.normal),
+                pango::Weight::Normal,
+                theme.colors.on_layer1,
+                0.6,
+                cx,
+                wy + self.s(38.0),
+                Some(cw),
+                true,
+            );
+            // Quick shortcuts to the most used pages, stretched to fill.
+            let mut qy = wy + self.s(64.0);
+            let shortcuts = [Page::Personalization, Page::Accents, Page::Bar, Page::Panels];
+            let avail = (py + panel_h - self.s(48.0)) - qy;
+            let n = shortcuts.len() as f64;
+            let row_h = ((avail - self.s(6.0) * (n - 1.0)) / n).clamp(self.s(52.0), self.s(88.0));
+            for page in shortcuts {
+                fill_rounded(cr, cx, qy, cw, row_h, theme.rounding.normal as f64, theme.colors.layer1_base);
+                draw_icon(cr, theme, page.icon(), self.s(20.0), theme.colors.primary, 1.0, cx + self.s(26.0), qy + row_h / 2.0);
+                draw_text(
+                    cr,
+                    page.label(),
+                    &theme.fonts.family.title,
+                    self.fs(theme.fonts.size.normal),
+                    pango::Weight::Medium,
+                    theme.colors.on_layer1,
+                    1.0,
+                    cx + self.s(48.0),
+                    qy + self.s(10.0),
+                    Some(cw - self.s(60.0)),
+                    true,
+                );
+                draw_text(
+                    cr,
+                    page.description(),
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.smallest),
+                    pango::Weight::Normal,
+                    theme.colors.on_layer1,
+                    0.55,
+                    cx + self.s(48.0),
+                    qy + self.s(30.0),
+                    Some(cw - self.s(60.0)),
+                    true,
+                );
+                self.hits.push(Hit {
+                    x: cx,
+                    y: qy,
+                    w: cw,
+                    h: row_h,
+                    action: Action::SelectPage(page),
+                });
+                qy += row_h + self.s(6.0);
+            }
+        } else {
+            match self.page {
             Page::Personalization => cy = self.draw_personalization(cr, theme, cx, cy, cw),
             Page::Accents => cy = self.draw_accents(cr, theme, cx, cy, cw),
             Page::Wallpaper => cy = self.draw_wallpaper(cr, theme, cx, cy, cw),
@@ -670,6 +925,7 @@ impl Module for Settings {
             Page::Hyprland => cy = self.draw_hyprland(cr, theme, cx, cy, cw),
             Page::Updates => cy = self.draw_updates(cr, theme, cx, cy, cw),
             Page::About => cy = self.draw_about(cr, theme, cx, cy, cw),
+            }
         }
         // Content height actually used, for scroll clamping.
         self.content_used = cy + self.scroll - content_top;
@@ -694,12 +950,12 @@ impl Module for Settings {
         let save_x = px + panel_w - save_w - self.s(24.0);
         let save_y = py + panel_h - self.s(52.0);
         fill_rounded(cr, save_x, save_y, save_w, self.s(36.0), theme.rounding.small as f64, theme.colors.primary);
-        let (tw, th) = measure_text("Guardar", &theme.fonts.family.main, theme.fonts.size.normal as f64, pango::Weight::Medium);
+        let (tw, th) = measure_text("Guardar", &theme.fonts.family.main, self.fs(theme.fonts.size.normal), pango::Weight::Medium);
         draw_text(
             cr,
             "Guardar",
             &theme.fonts.family.main,
-            theme.fonts.size.normal as f64,
+            self.fs(theme.fonts.size.normal),
             pango::Weight::Medium,
             theme.colors.on_primary,
             1.0,
@@ -715,7 +971,7 @@ impl Module for Settings {
                 cr,
                 &self.status,
                 &theme.fonts.family.main,
-                theme.fonts.size.small as f64,
+                self.fs(theme.fonts.size.small),
                 pango::Weight::Normal,
                 theme.colors.success,
                 1.0,
@@ -737,6 +993,19 @@ impl Module for Settings {
                     match action {
                         Action::SelectPage(p) => {
                             self.page = p;
+                            self.open_category = Some(p.category());
+                            self.scroll = 0.0;
+                        }
+                        Action::SelectCategory(c) => {
+                            self.open_category = Some(c);
+                            // Land on the first page of the category.
+                            if let Some(first) = c.pages().first() {
+                                self.page = *first;
+                            }
+                            self.scroll = 0.0;
+                        }
+                        Action::BackToCategories => {
+                            self.open_category = None;
                             self.scroll = 0.0;
                         }
                         Action::Close => return Flow::Exit,
@@ -1002,7 +1271,7 @@ impl Settings {
             let color = theme.colors.by_name(key);
             fill_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, color);
             stroke_rounded(cr, sx, cy, sw, sw, theme.rounding.small as f64, 1.0, theme.colors.outline_variant);
-            draw_text(cr, label, &theme.fonts.family.main, theme.fonts.size.smallest as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.85, sx, cy + sw + self.s(4.0), Some(sw + self.s(10.0)), true);
+            draw_text(cr, label, &theme.fonts.family.main, self.fs(theme.fonts.size.smallest), pango::Weight::Normal, theme.colors.on_layer1, 0.85, sx, cy + sw + self.s(4.0), Some(sw + self.s(10.0)), true);
             self.hits.push(Hit { x: sx, y: cy, w: sw, h: sw, action: Action::OpenPicker(key.to_string()) });
             sx += sw + gap;
         }
@@ -1028,7 +1297,7 @@ impl Settings {
             cr,
             &accent.to_hex(),
             &theme.fonts.family.monospace,
-            theme.fonts.size.large as f64,
+            self.fs(theme.fonts.size.large),
             pango::Weight::Bold,
             if accent.is_dark() { theme.palette.on_primary } else { theme.palette.on_primary },
             1.0,
@@ -1041,7 +1310,7 @@ impl Settings {
             cr,
             "Color de acento activo",
             &theme.fonts.family.main,
-            theme.fonts.size.small as f64,
+            self.fs(theme.fonts.size.small),
             pango::Weight::Normal,
             if accent.is_dark() { theme.palette.on_primary } else { theme.palette.on_primary },
             0.8,
@@ -1102,7 +1371,7 @@ impl Settings {
                     cr,
                     name,
                     &theme.fonts.family.main,
-                    theme.fonts.size.normal as f64,
+                    self.fs(theme.fonts.size.normal),
                     pango::Weight::Medium,
                     theme.colors.on_layer2,
                     1.0,
@@ -1154,7 +1423,7 @@ impl Settings {
             cr,
             &format!("Carpeta de fondos: {dir}"),
             &theme.fonts.family.main,
-            theme.fonts.size.small as f64,
+            self.fs(theme.fonts.size.small),
             pango::Weight::Normal,
             theme.colors.on_layer1,
             0.7,
@@ -1258,7 +1527,7 @@ impl Settings {
             cr,
             &info,
             &theme.fonts.family.main,
-            theme.fonts.size.small as f64,
+            self.fs(theme.fonts.size.small),
             pango::Weight::Normal,
             theme.colors.on_layer1,
             0.7,
@@ -1291,7 +1560,7 @@ impl Settings {
         }
         let mut yy = cy;
         for line in lines {
-            draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.normal as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.9, x, yy, Some(w), true);
+            draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.normal), pango::Weight::Normal, theme.colors.on_layer1, 0.9, x, yy, Some(w), true);
             yy += self.s(24.0);
         }
         yy + self.s(16.0)
@@ -1307,11 +1576,11 @@ impl Settings {
                     continue;
                 }
                 let text = format!("{} · {} · {}", parts[0], parts[1], parts[2]);
-                draw_text(cr, &text, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.85, x, cy, Some(w), true);
+                draw_text(cr, &text, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.85, x, cy, Some(w), true);
                 cy += self.s(22.0);
             }
         } else {
-            draw_text(cr, "nmcli no disponible", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
+            draw_text(cr, "nmcli no disponible", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
             cy += self.s(22.0);
         }
         cy + self.s(16.0)
@@ -1330,9 +1599,9 @@ impl Settings {
             "repositorio: {}  ·  canal: {}",
             self.config.updates.repository, self.config.updates.channel
         );
-        draw_text(cr, &info, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
+        draw_text(cr, &info, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
         cy += self.s(24.0);
-        draw_text(cr, "Sistema: pacman + AUR se cuentan en el provider de actualizaciones.", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
+        draw_text(cr, "Sistema: pacman + AUR se cuentan en el provider de actualizaciones.", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
         cy + self.s(28.0)
     }
 
@@ -1366,8 +1635,8 @@ impl Settings {
         let bw = self.s(160.0);
         let bh = self.s(36.0);
         fill_rounded(cr, x, cy, bw, bh, theme.rounding.small as f64, theme.colors.primary);
-        let (tw, th) = measure_text("Recargar Hyprland", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium);
-        draw_text(cr, "Recargar Hyprland", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium, theme.colors.on_primary, 1.0, x + (bw - tw) / 2.0, cy + (bh - th) / 2.0, None, false);
+        let (tw, th) = measure_text("Recargar Hyprland", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Medium);
+        draw_text(cr, "Recargar Hyprland", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Medium, theme.colors.on_primary, 1.0, x + (bw - tw) / 2.0, cy + (bh - th) / 2.0, None, false);
         self.hits.push(Hit { x, y: cy, w: bw, h: bh, action: Action::ReloadHyprland });
         cy += bh + self.s(16.0);
 
@@ -1375,7 +1644,7 @@ impl Settings {
         if let Ok(out) = std::process::Command::new("hyprctl").args(["version"]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             let first = text.lines().next().unwrap_or("");
-            draw_text(cr, first, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
+            draw_text(cr, first, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
             cy += self.s(22.0);
         }
         if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() {
@@ -1390,7 +1659,7 @@ impl Settings {
                             m["refreshRate"].as_f64().unwrap_or(0.0),
                             m["scale"].as_f64().unwrap_or(1.0),
                         );
-                        draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
+                        draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
                         cy += self.s(20.0);
                     }
                 }
@@ -1401,7 +1670,7 @@ impl Settings {
 
     fn draw_about(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        draw_text(cr, "maple-shell", &theme.fonts.family.title, theme.fonts.size.huge as f64, pango::Weight::Bold, theme.colors.primary, 1.0, x, cy, Some(w), true);
+        draw_text(cr, "maple-shell", &theme.fonts.family.title, self.fs(theme.fonts.size.huge), pango::Weight::Bold, theme.colors.primary, 1.0, x, cy, Some(w), true);
         cy += self.s(34.0);
         let lines = [
             format!("Versión {}", env!("CARGO_PKG_VERSION")),
@@ -1411,7 +1680,7 @@ impl Settings {
             "Personalización centralizada en config.json".to_string(),
         ];
         for line in lines {
-            draw_text(cr, &line, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
+            draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
             cy += self.s(22.0);
         }
         cy += self.s(10.0);
@@ -1420,7 +1689,7 @@ impl Settings {
             crate::MODULE_COUNT,
             maple_providers::PROVIDER_COUNT
         );
-        draw_text(cr, &stats, &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
+        draw_text(cr, &stats, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
         cy + self.s(24.0)
     }
 
@@ -1437,7 +1706,7 @@ impl Settings {
             cr,
             &format!("Color: {key}"),
             &theme.fonts.family.title,
-            theme.fonts.size.normal as f64,
+            self.fs(theme.fonts.size.normal),
             pango::Weight::Semibold,
             theme.colors.on_layer1,
             1.0,
@@ -1455,7 +1724,7 @@ impl Settings {
             cr,
             &hex,
             &theme.fonts.family.monospace,
-            theme.fonts.size.small as f64,
+            self.fs(theme.fonts.size.small),
             pango::Weight::Bold,
             theme.colors.on_layer2,
             1.0,
@@ -1561,7 +1830,7 @@ impl Settings {
             cr,
             label,
             &theme.fonts.family.main,
-            theme.fonts.size.normal as f64,
+            self.fs(theme.fonts.size.normal),
             pango::Weight::Normal,
             theme.colors.on_layer1,
             1.0,
@@ -1600,7 +1869,7 @@ impl Settings {
             cr,
             label,
             &theme.fonts.family.main,
-            theme.fonts.size.normal as f64,
+            self.fs(theme.fonts.size.normal),
             pango::Weight::Normal,
             theme.colors.on_layer1,
             1.0,
@@ -1619,12 +1888,12 @@ impl Settings {
             Action::SliderAnimation => format!("{:.2}x", v * 2.0),
             _ => format!("{:.0}%", v * 100.0),
         };
-        let (pw, _) = measure_text(&display, &theme.fonts.family.numbers, theme.fonts.size.small as f64, pango::Weight::Medium);
+        let (pw, _) = measure_text(&display, &theme.fonts.family.numbers, self.fs(theme.fonts.size.small), pango::Weight::Medium);
         draw_text(
             cr,
             &display,
             &theme.fonts.family.numbers,
-            theme.fonts.size.small as f64,
+            self.fs(theme.fonts.size.small),
             pango::Weight::Medium,
             theme.colors.on_layer1,
             0.8,

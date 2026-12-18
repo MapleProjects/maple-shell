@@ -7,6 +7,7 @@
 
 pub mod bar;
 pub mod polkit;
+pub mod resources;
 pub mod corners;
 pub mod background;
 pub mod dock;

@@ -25,7 +25,7 @@
 
 use maple_core::render::{
     draw_icon, draw_text, fill_rounded, measure_text, paint_circular_outline,
-    paint_circular_progress,
+    paint_circular_progress, stroke_rounded,
 };
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
@@ -41,7 +41,9 @@ pub fn spec() -> maple_core::Spec {
     let width = theme.pxi(theme.sizes.vertical_bar_width as f64);
     maple_core::Spec::new(
         "maple-bar",
-        smithay_client_toolkit::shell::wlr_layer::Layer::Top,
+        // Overlay (not Top): a fullscreen game is promoted above Top, so the
+        // bar would never receive the pointer over Mapleblox or any game.
+        smithay_client_toolkit::shell::wlr_layer::Layer::Overlay,
         smithay_client_toolkit::shell::wlr_layer::Anchor::TOP
             | smithay_client_toolkit::shell::wlr_layer::Anchor::BOTTOM
             | smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT,
@@ -105,7 +107,17 @@ pub struct Bar {
     ws_hits: Vec<(f64, f64, f64, f64, i64)>,
     /// Clickable launcher button rect recorded during draw.
     launcher_hit: Option<(f64, f64, f64, f64)>,
+    /// Clickable resource ring rect recorded during draw.
+    resources_hit: Option<(f64, f64, f64, f64)>,
+    /// Rects of the status icons, bottom-up.
+    status_hits: Vec<(f64, f64, f64, f64)>,
 }
+
+/// Base index for status-icon hover tracking.
+const STATUS_HIT_BASE: usize = 10_000;
+
+/// Sentinel hover index for the resource ring.
+const RESOURCES_HIT: usize = 9998;
 
 /// Sentinel hover index for the launcher button (workspaces use 0..n).
 const LAUNCHER_HIT: usize = 9999;
@@ -151,7 +163,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new() }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -178,11 +190,11 @@ impl Module for Bar {
     /// While a fullscreen window is focused the bar is click-through, so the
     /// pointer never gets stuck on the left edge during a game.
     fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
-        if self.state.fullscreen {
-            InputRegion::Empty
-        } else {
-            InputRegion::Full
-        }
+        // Always clickable, including over fullscreen games: the pointer has
+        // to be able to reach the bar. When a fullscreen window is focused we
+        // only release the exclusive zone (see `surface_size`) so the game
+        // still gets the whole screen geometry.
+        InputRegion::Full
     }
 
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
@@ -262,7 +274,7 @@ impl Module for Bar {
         let _ = all_ids;
 
         self.ws_hits.clear();
-        for ws in ws_list.iter().take(shown) {
+        for (idx, ws) in ws_list.iter().take(shown).enumerate() {
             let active = ws.active || ws.id == self.state.active_workspace;
             let cy = y + ws_button / 2.0;
             let pill = theme.px(22.0);
@@ -271,6 +283,7 @@ impl Module for Bar {
             // can switch to a fresh workspace from the bar.
             self.ws_hits.push((0.0, y, w, ws_button, ws.id));
 
+            let ws_hovered = self.hovered == Some(idx);
             if active {
                 // Active workspace: primary pill.
                 fill_rounded(
@@ -280,6 +293,39 @@ impl Module for Bar {
                     pill,
                     pill,
                     theme.rounding.full as f64,
+                    theme.colors.primary,
+                );
+                if ws_hovered {
+                    stroke_rounded(
+                        cr,
+                        cx - pill / 2.0,
+                        cy - pill / 2.0,
+                        pill,
+                        pill,
+                        theme.rounding.full as f64,
+                        2.0,
+                        theme.colors.on_primary,
+                    );
+                }
+            } else if ws_hovered {
+                // Hover on an inactive workspace: visible container + ring.
+                fill_rounded(
+                    cr,
+                    cx - pill / 2.0,
+                    cy - pill / 2.0,
+                    pill,
+                    pill,
+                    theme.rounding.full as f64,
+                    theme.colors.layer2_hover,
+                );
+                stroke_rounded(
+                    cr,
+                    cx - pill / 2.0,
+                    cy - pill / 2.0,
+                    pill,
+                    pill,
+                    theme.rounding.full as f64,
+                    1.5,
                     theme.colors.primary,
                 );
             } else if !ws.classes.is_empty() {
@@ -571,9 +617,25 @@ impl Module for Bar {
             by -= theme.px(10.0);
         }
 
-        // Status icons stacked bottom-up.
-        for (icon, _label, color) in status_icons.iter().rev() {
+        // Status icons stacked bottom-up, each with a hover highlight.
+        self.status_hits.clear();
+        for (i, (icon, _label, color)) in status_icons.iter().rev().enumerate() {
             by -= theme.px(24.0);
+            let hit = (0.0, by, w, theme.px(24.0));
+            self.status_hits.push(hit);
+            let hovered = self.hovered == Some(STATUS_HIT_BASE + i);
+            if hovered {
+                let r = theme.px(11.0);
+                fill_rounded(
+                    cr,
+                    cx - r,
+                    by + theme.px(12.0) - r,
+                    r * 2.0,
+                    r * 2.0,
+                    r,
+                    theme.colors.layer2_hover,
+                );
+            }
             draw_icon(cr, theme, icon, icon_size, *color, 1.0, cx, by + theme.px(12.0));
         }
 
@@ -733,6 +795,13 @@ impl Module for Bar {
                 _ => Flow::Idle,
             },
             ModuleEvent::PointerPress(1, x, y) => {
+                // Resource ring: open the detailed panel next to the bar.
+                if let Some((hx, hy, hw, hh)) = self.resources_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        toggle_module("resources");
+                        return Flow::Redraw;
+                    }
+                }
                 // Launcher button: talk to maple-launcher over its socket.
                 if let Some((hx, hy, hw, hh)) = self.launcher_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
@@ -770,6 +839,25 @@ impl Module for Bar {
                         return Flow::Idle;
                     }
                 }
+                if let Some((hx, hy, hw, hh)) = self.resources_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        if self.hovered != Some(RESOURCES_HIT) {
+                            self.hovered = Some(RESOURCES_HIT);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
+                for (i, (hx, hy, hw, hh)) in self.status_hits.iter().enumerate() {
+                    if x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh {
+                        let idx = STATUS_HIT_BASE + i;
+                        if self.hovered != Some(idx) {
+                            self.hovered = Some(idx);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
                 let idx = Some((y / 28.0) as usize);
                 if idx != self.hovered {
                     self.hovered = idx;
@@ -790,6 +878,16 @@ impl Module for Bar {
             _ => Flow::Idle,
         }
     }
+}
+
+/// Toggle another maple-shell module by invoking its `toggle-*` subcommand.
+fn toggle_module(name: &str) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("maple-shell"));
+    let _ = std::process::Command::new(exe)
+        .arg(format!("toggle-{name}"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Toggle maple-launcher through its Unix socket, falling back to spawning it.
