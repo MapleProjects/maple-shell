@@ -291,6 +291,9 @@ impl Module for Notifications {
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // Scope the theme to this component: the per-component scale
+        // slider multiplies every `theme.px()` call below.
+        let theme = &theme.for_component("notifications");
         self.hits.clear();
         self.size = size;
         let w = size.width as f64;

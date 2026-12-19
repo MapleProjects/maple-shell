@@ -386,6 +386,12 @@ impl LayerApp {
     }
 
     /// Re-apply size and exclusive zone after a theme/scale change.
+    ///
+    /// Only invalidates the current configure when the requested size actually
+    /// changed. The compositor does NOT send a new `configure` when the size is
+    /// identical, so clearing `configured` unconditionally left `draw()`
+    /// bailing out forever: the surface froze after the first theme.changed
+    /// (every toggle and every slider release) and stopped repainting.
     fn apply_geometry(&mut self) {
         let (w, h, zone) = self.geometry();
         let Some(ref mut surf) = self.surface else { return };
@@ -393,11 +399,20 @@ impl LayerApp {
         // wlr-layer-shell: 0 means "let the compositor decide" for that axis.
         surf.layer.set_size(w.unwrap_or(0), h.unwrap_or(0));
         surf.layer.commit();
-        // Force a full repaint: the compositor will send a new configure with
-        // the updated size, and the buffer must be cleared to avoid stale
+        // Force a full repaint: the buffer must be cleared to avoid stale
         // pixels from the previous scale.
         surf.full_clear = true;
-        surf.configured = false;
+        // Keep the current configure when the size is unchanged: waiting for a
+        // configure that will never arrive froze the surface.
+        let size_changed = match (w, h) {
+            (Some(nw), Some(nh)) => nw != surf.width || nh != surf.height,
+            (Some(nw), None) => nw != surf.width,
+            (None, Some(nh)) => nh != surf.height,
+            (None, None) => false,
+        };
+        if size_changed {
+            surf.configured = false;
+        }
     }
 
     fn create_surface(&mut self) {

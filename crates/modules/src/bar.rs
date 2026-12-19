@@ -216,6 +216,9 @@ impl Module for Bar {
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // Scope the theme to this component: the per-component scale
+        // slider multiplies every `theme.px()` call below.
+        let theme = &theme.for_component("bar");
         let w = size.width as f64;
         let h = size.height as f64;
         let cx = w / 2.0;

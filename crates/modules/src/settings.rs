@@ -1042,18 +1042,6 @@ impl Module for Settings {
                 if b != 1 {
                     return Flow::Idle;
                 }
-                for h in self.hits.iter().filter(|h| format!("{:?}", h.action).contains("Notif")) {
-                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
-                }
-                for h in &self.hits {
-                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
-                }
-                for h in &self.hits {
-                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
-                }
-                for h in self.hits.iter().filter(|h| format!("{:?}", h.action).contains("SliderNotifTimeout")) {
-                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
-                }
                 if let Some(action) = self.hit(x, y) {
                     match action {
                         Action::SelectPage(p) => {
@@ -1348,8 +1336,6 @@ impl Module for Settings {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
-                if self.dragging.is_some() {
-                }
                 if let Some(action) = self.dragging.clone() {
                     match action {
                         Action::PickerSv => {
@@ -1500,6 +1486,13 @@ impl Settings {
 
     /// Acentos: modern colour cards with a big preview, hex field and presets.
     fn draw_accents(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        // When the colour picker is open it REPLACES the page content. It has to
+        // be checked before anything else is painted: drawing it at the end
+        // (as it used to be) put the picker on top of the toggles and the
+        // preview card, which is the overlapping mess the user saw.
+        if self.picker_key.is_some() {
+            return self.draw_picker(cr, theme, x, y, w);
+        }
         let mut cy = y;
 
         cy = self.draw_toggle(
@@ -1616,10 +1609,6 @@ impl Settings {
             }
         }
 
-        // The picker, when open, replaces the page.
-        if self.picker_key.is_some() {
-            return self.draw_picker(cr, theme, x, y, w);
-        }
         cy
     }
 
@@ -2517,10 +2506,13 @@ impl Settings {
         let kx = if value { sx + sw_w - knob - self.s(3.0) } else { sx + self.s(3.0) };
         fill_rounded(cr, kx, sy + self.s(3.0), knob, knob, knob / 2.0, theme.colors.on_primary);
         // Whole row is the target, not just the switch: clicking the label
-        // must toggle it too (Android behaviour).
+        // must toggle it too (Android behaviour). The rect is exactly the row
+        // this control occupies: extending it past the row made it overlap the
+        // slider drawn right below, and `hit()` (which scans in reverse) then
+        // picked the slider for presses on the toggle's bottom edge.
         self.hits.push(Hit {
             x: x - self.s(8.0),
-            y: y - self.s(4.0),
+            y,
             w: w + self.s(16.0),
             h: self.s(44.0),
             action,
@@ -2591,10 +2583,11 @@ impl Settings {
         let kx = x + w * v as f64 - knob / 2.0;
         fill_rounded(cr, kx, track_y + track_h / 2.0 - knob / 2.0, knob, knob, knob / 2.0, theme.colors.primary);
         // The whole row is clickable (label + value + track), not just the
-        // 26px track: clicking the label must move the slider too.
+        // 26px track: clicking the label must move the slider too. The rect is
+        // exactly this row so it never overlaps the control above or below.
         self.hits.push(Hit {
             x: x - self.s(8.0),
-            y: y - self.s(6.0),
+            y,
             w: w + self.s(16.0),
             h: self.s(62.0),
             action: action.clone(),

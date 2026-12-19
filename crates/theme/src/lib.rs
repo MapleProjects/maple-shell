@@ -383,6 +383,40 @@ impl Theme {
         v * self.component_scale(name) as f64
     }
 
+    /// A view of this theme scoped to one component.
+    ///
+    /// Every module draws through `theme.px()` / `theme.pxi()`, which multiply
+    /// by `ui_scale`. Returning a clone whose `ui_scale` is the component's
+    /// effective scale (and whose sizes/fonts/rounding are rescaled by the same
+    /// ratio) makes the per-component scale slider work without touching a
+    /// single drawing call: the module just starts its `draw` with
+    /// `let theme = &theme.for_component("sidebar");`.
+    ///
+    /// `sizes`, `fonts` and `rounding` are already multiplied by the master
+    /// `ui_scale` in [`Theme::from_personalization`], so the ratio between the
+    /// component scale and the master scale is what has to be applied on top.
+    pub fn for_component(&self, name: &str) -> Theme {
+        let target = self.component_scale(name);
+        let ratio = if self.ui_scale > 0.0 {
+            target / self.ui_scale
+        } else {
+            1.0
+        };
+        if (ratio - 1.0).abs() < 1e-4 {
+            return self.clone();
+        }
+        let mut t = self.clone();
+        t.ui_scale = target;
+        // `Sizes::scaled` overwrites `scale` with the ratio, so restore the
+        // accumulated value afterwards.
+        t.sizes = self.sizes.scaled(ratio);
+        t.sizes.scale = self.sizes.scale * ratio;
+        t.fonts.size = self.fonts.size.scaled(ratio);
+        t.fonts.scale = self.fonts.scale * ratio;
+        t.rounding = self.rounding.scaled(ratio);
+        t
+    }
+
     /// Effective accent colour for a component.
     pub fn accent_for(&self, name: &str) -> Rgba {
         self.components

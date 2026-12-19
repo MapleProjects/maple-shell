@@ -63,6 +63,9 @@ impl Module for MediaControls {
     fn init(&mut self, _theme: &Theme, _size: SurfaceSize) {}
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // Scope the theme to this component: the per-component scale
+        // slider multiplies every `theme.px()` call below.
+        let theme = &theme.for_component("media");
         self.hits.clear();
         if !self.state.active {
             return;

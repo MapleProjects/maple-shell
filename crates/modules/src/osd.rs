@@ -52,6 +52,9 @@ impl Module for Osd {
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // Scope the theme to this component: the per-component scale
+        // slider multiplies every `theme.px()` call below.
+        let theme = &theme.for_component("osd");
         if !self.visible {
             return;
         }

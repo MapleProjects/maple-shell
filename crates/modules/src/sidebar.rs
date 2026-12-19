@@ -23,6 +23,9 @@ pub fn spec() -> maple_core::Spec {
     .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar."])
 }
 
+/// Design width of the sidebar at scale 1.0.
+const SIDEBAR_WIDTH: f64 = 460.0;
+
 #[derive(Debug, Clone)]
 struct Hit {
     x: f64,
@@ -149,7 +152,18 @@ impl Module for Sidebar {
         self.theme = theme.clone();
     }
 
+    /// The sidebar's width follows its own scale, so the surface grows and
+    /// shrinks with the slider instead of keeping a fixed 460px box and only
+    /// scaling the content inside it.
+    fn surface_size(&self, theme: &Theme) -> Option<(Option<u32>, Option<u32>, i32)> {
+        let w = theme.px_for("sidebar", SIDEBAR_WIDTH).round().max(1.0) as u32;
+        Some((Some(w), None, -1))
+    }
+
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // Scope the theme to this component: the per-component scale
+        // slider multiplies every `theme.px()` call below.
+        let theme = &theme.for_component("sidebar");
         self.hits.clear();
         // Slide-in from the right edge while the animation runs.
         if self.anim < 1.0 {
@@ -501,7 +515,7 @@ impl Module for Sidebar {
                     let margin = 5.0;
                     let pad = 10.0;
                     let inner_x = margin + pad;
-                    let inner_w = self.theme.px(460.0) - margin * 2.0 - pad * 2.0;
+                    let inner_w = self.theme.px_for("sidebar", SIDEBAR_WIDTH) - margin * 2.0 - pad * 2.0;
                     let t = ((x - inner_x) / inner_w).clamp(0.0, 1.0);
                     match action {
                         Action::SliderVolume => {
