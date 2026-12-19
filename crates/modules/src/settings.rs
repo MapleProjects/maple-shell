@@ -233,7 +233,6 @@ enum Action {
     ToggleAnimation,
     ToggleTransparencyGlobal,
     ToggleAccentGlobal,
-    SliderUiScale,
     SliderBackground,
     SliderContent,
     SliderRounding,
@@ -291,7 +290,6 @@ enum Action {
     // Hyprland
     ReloadHyprland,
     // Footer
-    Save,
     Close,
 }
 
@@ -388,20 +386,6 @@ impl Settings {
         }
     }
 
-    fn save(&mut self) {
-        match self.config.save_to(&maple_config::default_config_path()) {
-            Ok(()) => {
-                self.status = "Guardado".into();
-                if let Ok(mut client) = maple_ipc::Client::connect_default() {
-                    let _ = client.publish(&maple_ipc::Message::new(
-                        "theme.changed",
-                        serde_json::json!({ "source": "settings" }),
-                    ));
-                }
-            }
-            Err(e) => self.status = format!("Error: {e}"),
-        }
-    }
 
     /// Resolve a design pixel against the frozen geometry. Using the live
     /// `self.s()` here made the panel shift while a scale slider was being
@@ -442,7 +426,6 @@ impl Settings {
         let Some((track_x, track_w)) = geometry else { return };
         let t = ((x - track_x) / track_w).clamp(0.0, 1.0) as f32;
         match action {
-            Action::SliderUiScale => self.config.personalization.ui_scale = 0.5 + t * 1.5,
             Action::SliderBackground => {
                 self.config.personalization.transparency.background_transparency = t
             }
@@ -599,7 +582,10 @@ impl Module for Settings {
         let _ = std::fs::write(&path, std::process::id().to_string());
     }
 
-    fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+    fn draw(&mut self, cr: &Context, _theme: &Theme, size: SurfaceSize) {
+        // Paint with our own theme: `apply_preview` updates it on every drag
+        // frame, while the runtime's copy only changes on theme.changed.
+        let theme = &self.theme.clone();
         self.hits.clear();
         self.tracks.clear();
         let w = size.width as f64;
@@ -1007,7 +993,8 @@ impl Module for Settings {
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
             Page::Connections => cy = self.draw_network(cr, theme, cx, cy, cw),
             Page::Hyprland => cy = self.draw_hyprland(cr, theme, cx, cy, cw),
-            Page::ShellUpdates | Page::SystemUpdates => cy = self.draw_updates(cr, theme, cx, cy, cw),
+            Page::ShellUpdates => cy = self.draw_shell_updates(cr, theme, cx, cy, cw),
+            Page::SystemUpdates => cy = self.draw_system_updates(cr, theme, cx, cy, cw),
             Page::About => cy = self.draw_about(cr, theme, cx, cy, cw),
             }
         }
@@ -1055,6 +1042,18 @@ impl Module for Settings {
                 if b != 1 {
                     return Flow::Idle;
                 }
+                for h in self.hits.iter().filter(|h| format!("{:?}", h.action).contains("Notif")) {
+                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
+                }
+                for h in &self.hits {
+                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
+                }
+                for h in &self.hits {
+                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
+                }
+                for h in self.hits.iter().filter(|h| format!("{:?}", h.action).contains("SliderNotifTimeout")) {
+                    eprintln!("  {:?} rect=({:.0},{:.0},{:.0},{:.0})", h.action, h.x, h.y, h.w, h.h);
+                }
                 if let Some(action) = self.hit(x, y) {
                     match action {
                         Action::SelectPage(p) => {
@@ -1075,7 +1074,6 @@ impl Module for Settings {
                             self.scroll = 0.0;
                         }
                         Action::Close => return Flow::Exit,
-                        Action::Save => self.save(),
                         Action::ToggleTransparency => {
                             self.config.personalization.transparency.enabled =
                                 !self.config.personalization.transparency.enabled;
@@ -1241,10 +1239,25 @@ impl Module for Settings {
                                 "Hotspot: usar «nmcli device wifi hotspot» en la terminal".into();
                         }
                         Action::ConnectWifi(ssid) => {
-                            let _ = std::process::Command::new("nmcli")
-                                .args(["dev", "wifi", "connect", &ssid])
-                                .output();
-                            self.status = format!("Conectando a {ssid}…");
+                            // Never disconnect by clicking the active network:
+                            // that silently killed the internet. Only connect.
+                            let active = std::process::Command::new("nmcli")
+                                .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+                                .output()
+                                .map(|o| {
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .lines()
+                                        .any(|l| l.starts_with("yes:") && l.ends_with(&ssid))
+                                })
+                                .unwrap_or(false);
+                            if active {
+                                self.status = format!("{ssid} ya está conectada");
+                            } else {
+                                let _ = std::process::Command::new("nmcli")
+                                    .args(["dev", "wifi", "connect", &ssid])
+                                    .output();
+                                self.status = format!("Conectando a {ssid}…");
+                            }
                         }
                         Action::ConnectBt(mac) => {
                             let _ = std::process::Command::new("bluetoothctl")
@@ -2095,25 +2108,6 @@ impl Settings {
     }
 
     /// Actualizaciones.
-    fn draw_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
-        let mut cy = y;
-        cy = self.draw_toggle(
-            cr, theme, x, cy, w,
-            "Comprobar actualizaciones",
-            self.config.updates.enabled,
-            Action::ToggleUpdates,
-        );
-        let info = format!(
-            "repositorio: {}  ·  canal: {}",
-            self.config.updates.repository, self.config.updates.channel
-        );
-        draw_text(cr, &info, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-        cy += self.s(24.0);
-        draw_text(cr, "Sistema: pacman + AUR se cuentan en el provider de actualizaciones.", &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.6, x, cy, Some(w), true);
-        cy + self.s(28.0)
-    }
-
-    /// Barra: contenido y disposición.
     fn draw_bar(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         cy = self.draw_toggle(cr, theme, x, cy, w, "Fondo de la barra", self.config.modules.bar.show_background, Action::ToggleBarBackground);
@@ -2173,6 +2167,93 @@ impl Settings {
                 }
             }
         }
+        cy
+    }
+
+    /// Actualizaciones de la shell: componentes de maple-shell por hash.
+    fn draw_shell_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Comprobar actualizaciones de la shell",
+            self.config.updates.enabled,
+            Action::ToggleUpdates,
+        );
+        let info = format!(
+            "repositorio: {}  ·  canal: {}",
+            self.config.updates.repository, self.config.updates.channel
+        );
+        cy = self.draw_info(cr, theme, x, cy, w, &info);
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Cada componente se valida por sha256; solo se descarga lo que cambió.",
+        );
+        cy += self.s(8.0);
+        cy = self.section_label(cr, theme, x, cy, w, "Componentes instalados");
+        let dir = maple_updater::default_components_dir();
+        let mut shown = 0;
+        for name in maple_theme::COMPONENTS {
+            let version = maple_updater::installed_version(&dir, name);
+            let label = match version {
+                Some(v) => format!("{name}  ·  v{v}"),
+                None => format!("{name}  ·  no instalado"),
+            };
+            cy = self.draw_info(cr, theme, x, cy, w, &label);
+            shown += 1;
+            if shown >= 8 {
+                break;
+            }
+        }
+        cy
+    }
+
+    /// Actualizaciones del sistema: paquetes de pacman y AUR.
+    fn draw_system_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        cy = self.section_label(cr, theme, x, cy, w, "Paquetes pendientes");
+
+        // pacman
+        let pacman = std::process::Command::new("checkupdates")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+            .unwrap_or(0);
+        // AUR
+        let aur = ["yay", "paru"]
+            .iter()
+            .find_map(|h| {
+                std::process::Command::new(h)
+                    .arg("-Qua")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+            })
+            .unwrap_or(0);
+
+        cy = self.draw_info(cr, theme, x, cy, w, &format!("pacman: {pacman} actualizaciones"));
+        cy = self.draw_info(cr, theme, x, cy, w, &format!("AUR: {aur} actualizaciones"));
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            &format!("Total: {} paquetes", pacman + aur),
+        );
+        cy += self.s(10.0);
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Actualiza con: sudo pacman -Syu  ·  yay -Sua",
+        );
         cy
     }
 
@@ -2435,7 +2516,15 @@ impl Settings {
         let knob = self.s(20.0);
         let kx = if value { sx + sw_w - knob - self.s(3.0) } else { sx + self.s(3.0) };
         fill_rounded(cr, kx, sy + self.s(3.0), knob, knob, knob / 2.0, theme.colors.on_primary);
-        self.hits.push(Hit { x: sx, y: sy, w: sw_w, h: sw_h, action });
+        // Whole row is the target, not just the switch: clicking the label
+        // must toggle it too (Android behaviour).
+        self.hits.push(Hit {
+            x: x - self.s(8.0),
+            y: y - self.s(4.0),
+            w: w + self.s(16.0),
+            h: self.s(44.0),
+            action,
+        });
         y + self.s(44.0)
     }
 
@@ -2451,6 +2540,11 @@ impl Settings {
         value: f32,
         action: Action,
     ) -> f64 {
+        // Inset the control so it does not run edge to edge: a slider that
+        // spans the whole content width reads as a divider, not a control.
+        let inset = self.s(28.0);
+        let x = x + inset;
+        let w = (w - inset * 2.0).max(self.s(120.0));
         let v = value.clamp(0.0, 1.0);
         draw_text(
             cr,
@@ -2468,8 +2562,7 @@ impl Settings {
         // Show the real value, not the normalized slider position: a scale of
         // 1.0 sits at 33% of the track but must read "1.00x".
         let display = match action {
-            Action::SliderUiScale
-            | Action::SliderRounding
+            Action::SliderRounding
             | Action::SliderSizes
             | Action::SliderFonts => format!("{:.2}x", 0.5 + v * 1.5),
             Action::SliderAnimation => format!("{:.2}x", v * 2.0),

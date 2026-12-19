@@ -11,6 +11,7 @@ maple-theme = { path = "../theme" }
 maple-config = { path = "../config" }
 maple-ipc = { path = "../ipc" }
 maple-providers = { path = "../providers" }
+maple-updater = { path = "../updater" }
 anyhow = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

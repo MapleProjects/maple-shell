@@ -627,6 +627,7 @@ dependencies = [
  "maple-ipc",
  "maple-providers",
  "maple-theme",
+ "maple-updater",
  "pangocairo",
  "serde",
  "serde_json",
