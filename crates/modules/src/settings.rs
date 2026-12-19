@@ -1335,6 +1335,8 @@ impl Module for Settings {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
+                if self.dragging.is_some() {
+                }
                 if let Some(action) = self.dragging.clone() {
                     match action {
                         Action::PickerSv => {

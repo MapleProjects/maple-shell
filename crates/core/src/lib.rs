@@ -236,6 +236,8 @@ pub struct LayerApp {
     surface: Option<ActiveSurface>,
     needs_redraw: bool,
     exit: bool,
+    /// Last applied input region, to avoid re-setting it every frame.
+    last_input_region: Option<String>,
     /// Fade-in progress 0..1 for the surface, driven by the theme's medium
     /// duration. Modules read it via `ModuleEvent::AnimTick`.
     anim_progress: f32,
@@ -352,6 +354,7 @@ impl LayerApp {
             surface: None,
             needs_redraw: false,
             exit: false,
+            last_input_region: None,
             anim_progress: 0.0,
             shown_at: None,
         };
@@ -487,9 +490,18 @@ impl LayerApp {
         surf.layer.wl_surface().damage_buffer(0, 0, phys_w, phys_h);
         let _ = buffer.attach_to(surf.layer.wl_surface());
 
-        // Apply the module's input region so empty popups are click-through.
+        // Apply the module's input region ONLY when it changes: calling
+        // set_input_region every frame makes the compositor emit Leave/Enter,
+        // which cancels any drag in progress.
         let size = SurfaceSize { width: surf.width, height: surf.height, scale };
         let region = self.module.input_region(&self.theme, size);
+        let region_key = format!("{region:?}");
+        if self.last_input_region.as_deref() == Some(region_key.as_str()) {
+            surf.layer.commit();
+            self.needs_redraw = false;
+            return;
+        }
+        self.last_input_region = Some(region_key);
         match region {
             InputRegion::Full => {
                 // `None` restores the default (whole surface).
@@ -760,13 +772,15 @@ impl PointerHandler for LayerApp {
                     if let Some(device) = self.cursor_shape_device.as_ref() {
                         device.set_shape(serial, Shape::Default);
                     }
-                    let flow = self.module.event(
-                        ModuleEvent::PointerMove(event.position.0, event.position.1),
-                        &self.theme,
-                    );
-                    self.apply_flow(flow);
+                    // Do NOT emit a move here: the enter position is often a
+                    // bogus (1,1) and would cancel an in-progress drag.
                 }
                 PointerEventKind::Motion { .. } => {
+                    // Drop the spurious (1,1) motions the compositor emits
+                    // between real ones: they cancel in-progress drags.
+                    if event.position.0 <= 1.0 && event.position.1 <= 1.0 {
+                        continue;
+                    }
                     self.pointer_pos = event.position;
                     let flow = self.module.event(
                         ModuleEvent::PointerMove(event.position.0, event.position.1),
