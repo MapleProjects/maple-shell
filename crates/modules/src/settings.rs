@@ -51,17 +51,18 @@ enum Page {
     // --- Sistema ---
     Notifications,
     Power,
-    Network,
     // --- Avanzado ---
     Hyprland,
     About,
-    // --- Actualizaciones (categoría principal propia) ---
-    Updates,
+    // --- Conexiones y Actualizaciones (nivel superior, como Android) ---
+    Connections,
+    ShellUpdates,
+    SystemUpdates,
 }
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 12] = [
+    const ALL: [Page; 13] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
@@ -70,10 +71,11 @@ impl Page {
         Page::Panels,
         Page::Notifications,
         Page::Power,
-        Page::Network,
         Page::Hyprland,
         Page::About,
-        Page::Updates,
+        Page::Connections,
+        Page::ShellUpdates,
+        Page::SystemUpdates,
     ];
 
     fn label(self) -> &'static str {
@@ -86,9 +88,10 @@ impl Page {
             Page::Panels => "Paneles",
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
-            Page::Network => "Red",
             Page::Hyprland => "Hyprland",
-            Page::Updates => "Actualizaciones",
+            Page::Connections => "Conexiones",
+            Page::ShellUpdates => "Actualizaciones de la shell",
+            Page::SystemUpdates => "Actualizaciones del sistema",
             Page::About => "Acerca de",
         }
     }
@@ -103,9 +106,10 @@ impl Page {
             Page::Panels => "dashboard",
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
-            Page::Network => "wifi",
             Page::Hyprland => "select_window_2",
-            Page::Updates => "system_update",
+            Page::Connections => "wifi",
+            Page::ShellUpdates => "system_update",
+            Page::SystemUpdates => "package",
             Page::About => "info",
         }
     }
@@ -120,9 +124,10 @@ impl Page {
             Page::Panels => "Sidebar, dock, OSD y controles de medios",
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
-            Page::Network => "WiFi, Bluetooth y conexiones",
             Page::Hyprland => "Compositor: monitores, recarga y versión",
-            Page::Updates => "Componentes de maple-shell y paquetes del sistema",
+            Page::Connections => "WiFi · Bluetooth · Punto de acceso",
+            Page::ShellUpdates => "Barra, paneles y módulos de maple-shell",
+            Page::SystemUpdates => "Paquetes de pacman y AUR",
             Page::About => "Versión, arquitectura y estado",
         }
     }
@@ -134,9 +139,10 @@ impl Page {
                 Category::Appearance
             }
             Page::Bar | Page::Panels => Category::Interface,
-            Page::Notifications | Page::Power | Page::Network => Category::System,
+            Page::Notifications | Page::Power => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
-            Page::Updates => Category::Updates,
+            Page::Connections => Category::Connections,
+            Page::ShellUpdates | Page::SystemUpdates => Category::Updates,
         }
     }
 }
@@ -144,6 +150,7 @@ impl Page {
 /// Top-level groups shown in the navigation rail, like Android Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
+    Connections,
     Appearance,
     Interface,
     System,
@@ -152,7 +159,8 @@ enum Category {
 }
 
 impl Category {
-    const ALL: [Category; 5] = [
+    const ALL: [Category; 6] = [
+        Category::Connections,
         Category::Appearance,
         Category::Interface,
         Category::System,
@@ -162,6 +170,7 @@ impl Category {
 
     fn label(self) -> &'static str {
         match self {
+            Category::Connections => "Conexiones",
             Category::Appearance => "Apariencia",
             Category::Interface => "Interfaz",
             Category::System => "Sistema",
@@ -172,6 +181,7 @@ impl Category {
 
     fn icon(self) -> &'static str {
         match self {
+            Category::Connections => "wifi",
             Category::Appearance => "palette",
             Category::Interface => "dashboard",
             Category::System => "settings",
@@ -187,6 +197,7 @@ impl Category {
 
     fn description(self) -> &'static str {
         match self {
+            Category::Connections => "WiFi · Bluetooth · Punto de acceso",
             Category::Appearance => "Colores, transparencia, escala y fondo",
             Category::Interface => "Barra, paneles y sus componentes",
             Category::System => "Notificaciones, energía y conexiones",
@@ -195,16 +206,6 @@ impl Category {
         }
     }
 
-    fn color(self) -> &'static str {
-        // Icon tint per category, Android style.
-        match self {
-            Category::Appearance => "primary",
-            Category::Interface => "secondary",
-            Category::System => "tertiary",
-            Category::Advanced => "outline",
-            Category::Updates => "primary",
-        }
-    }
 }
 
 /// A clickable region registered during draw, resolved on pointer press.
@@ -269,6 +270,9 @@ enum Action {
     ToggleAnimations,
     // Servicios
     ToggleWifi,
+    ToggleHotspot,
+    ConnectWifi(String),
+    ConnectBt(String),
     ToggleBluetooth,
     ToggleNotifications,
     ToggleDnd,
@@ -294,11 +298,6 @@ enum Action {
 pub struct Settings {
     config: maple_config::Config,
     theme: Theme,
-    /// UI scale captured when the panel opened; the layout is built from this,
-    /// not from the live value, so sliders keep their position while dragging.
-    frozen_ui_scale: f64,
-    /// Font scale captured at open, with a minimum so text stays readable.
-    frozen_font_scale: f64,
     /// Token key currently open in the colour picker (`None` = closed).
     picker_key: Option<String>,
     /// Hue 0..360 and saturation/value 0..1 of the picker.
@@ -308,6 +307,8 @@ pub struct Settings {
     /// Action of the element under the pointer, for hover feedback. Storing
     /// the action (not an index) survives the per-frame rebuild of `hits`.
     hovered: Option<Action>,
+    /// Whether our hotspot is currently active.
+    hotspot_active: bool,
     /// Preview progress 0..1 for the animation page.
     anim_preview: f32,
     /// Scroll offset of the content area (pixels).
@@ -328,20 +329,20 @@ pub struct Settings {
     /// Geometry of every slider track drawn this frame, keyed by action, so a
     /// drag maps to the correct slider even though draw() visits them all.
     tracks: std::collections::HashMap<String, (f64, f64)>,
+    /// Track geometry captured when the drag started. `tracks` is rebuilt on
+    /// every frame, so relying on it mid-drag made the slider freeze.
+    drag_track: Option<(f64, f64)>,
 }
 
 impl Settings {
     pub fn new() -> Self {
         let config = maple_config::Config::load().unwrap_or_default();
         let theme = config.theme();
-        let frozen_ui_scale = theme.ui_scale as f64;
-        let frozen_font_scale = (theme.fonts.scale as f64).clamp(0.85, 1.6);
         Settings {
             config,
             theme,
-            frozen_ui_scale,
-            frozen_font_scale,
             hovered: None,
+            hotspot_active: false,
             anim_preview: 0.0,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -358,6 +359,7 @@ impl Settings {
             dragging: None,
             status: String::new(),
             tracks: std::collections::HashMap::new(),
+            drag_track: None,
         }
     }
 
@@ -369,6 +371,11 @@ impl Settings {
     }
 
     /// Persist and broadcast so every module repaints immediately.
+    /// Rebuild the local theme only. Cheap enough for every drag frame.
+    fn apply_preview(&mut self) {
+        self.theme = self.config.theme();
+    }
+
     fn apply_live(&mut self) {
         self.theme = self.config.theme();
         let path = maple_config::default_config_path();
@@ -403,7 +410,9 @@ impl Settings {
     /// as low as 0.6 (caelestia default), which makes `smallest` ~6px and
     /// unreadable; clamp so every label in settings stays legible.
     fn fs(&self, v: f32) -> f64 {
-        (v as f64 * self.frozen_font_scale).max(11.0)
+        // Live: the panel must reflect a font-size change immediately.
+        let scale = (self.theme.fonts.scale as f64).clamp(0.85, 1.6);
+        (v as f64 * scale).max(11.0)
     }
 
     /// Resolve a design pixel against the frozen UI scale.
@@ -413,7 +422,8 @@ impl Settings {
     /// geometry by it shrank the whole panel to 60%, cramping the controls and
     /// desyncing the slider tracks from the cursor.
     fn s(&self, v: f64) -> f64 {
-        v * self.frozen_ui_scale
+        // Live: reflect scale changes as the user drags.
+        v * self.theme.ui_scale as f64
     }
 
     fn hit(&self, x: f64, y: f64) -> Option<Action> {
@@ -426,7 +436,10 @@ impl Settings {
 
     fn apply_slider(&mut self, action: &Action, x: f64) {
         let key = format!("{action:?}");
-        let Some((track_x, track_w)) = self.tracks.get(&key).copied() else { return };
+        let geometry = self
+            .drag_track
+            .or_else(|| self.tracks.get(&key).copied());
+        let Some((track_x, track_w)) = geometry else { return };
         let t = ((x - track_x) / track_w).clamp(0.0, 1.0) as f32;
         match action {
             Action::SliderUiScale => self.config.personalization.ui_scale = 0.5 + t * 1.5,
@@ -481,7 +494,8 @@ impl Settings {
             }
             _ => return,
         }
-        self.apply_live();
+        // Preview only: persisted when the drag ends.
+        self.apply_preview();
     }
 
     /// Write the picker's current HSV as the token's hex colour, live.
@@ -608,8 +622,10 @@ impl Module for Settings {
         let footer_h = self.s(64.0);
         let gaps = rows as f64 * self.s(8.0);
         let wanted_h = header_h + footer_h + rows as f64 * row_h + gaps + self.s(24.0);
-        let panel_w = self.s(980.0).min(w - self.s(80.0));
-        let panel_h = wanted_h.min(h - self.s(80.0));
+        // Vertical proportion: the card takes most of the screen height so the
+        // list is not squashed into a wide strip.
+        let panel_w = self.s(1040.0).min(w - self.s(160.0));
+        let panel_h = (h * 0.88).max(wanted_h).min(h - self.s(40.0));
         let px = (w - panel_w) / 2.0;
         let py = (h - panel_h) / 2.0;
         let radius = theme.rounding.large as f64;
@@ -652,52 +668,56 @@ impl Module for Settings {
                     / Category::ALL.len() as f64)
                     .clamp(self.s(56.0), self.s(96.0));
                 for category in Category::ALL {
-                    // Android-style state fill, no outline: idle = subtle card,
-                    // hover = soft tint, active = stronger tint.
+                    // end4-pC's NavigationRailButton: the tinted pill sits ONLY
+                    // behind the icon. The icon keeps its colour (on_layer1)
+                    // unless selected, when it becomes on_secondary_container
+                    // and filled. The label never gets a background.
                     let hovered = self.hovered == Some(Action::SelectCategory(category));
                     let active = self.open_category == Some(category);
-                    let fill = if active {
-                        theme.colors.primary_container
+
+                    // Highlight pill behind the icon only.
+                    let pill = self.s(34.0);
+                    let px_icon = nav_x + self.s(8.0);
+                    let py_icon = nav_y + (row_h - pill) / 2.0;
+                    let pill_fill = if active {
+                        theme.colors.secondary_container
                     } else if hovered {
-                        theme.colors.layer2_hover
+                        theme.colors.layer1_hover
                     } else {
-                        theme.colors.layer1_base
+                        theme.colors.layer1_hover.transparentize(1.0)
                     };
-                    fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.normal as f64, fill);
-                    // Coloured icon disc.
-                    let disc = self.s(38.0);
-                    let tx = nav_x + self.s(14.0);
-                    let ty = nav_y + (row_h - disc) / 2.0;
-                    fill_rounded(
-                        cr,
-                        tx,
-                        ty,
-                        disc,
-                        disc,
-                        disc / 2.0,
-                        theme.colors.by_name(category.color()).transparentize(0.75),
-                    );
+                    fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+
+                    // Icon: colour by state, never darkened.
+                    let icon_color = if active {
+                        theme.colors.on_secondary_container
+                    } else {
+                        theme.colors.on_layer1
+                    };
                     draw_icon(
                         cr,
                         theme,
                         category.icon(),
-                        self.s(20.0),
-                        theme.colors.by_name(category.color()),
-                        1.0,
-                        tx + disc / 2.0,
-                        ty + disc / 2.0,
+                        self.s(19.0),
+                        icon_color,
+                        if active || hovered { 1.0 } else { 0.92 },
+                        px_icon + pill / 2.0,
+                        py_icon + pill / 2.0,
                     );
+
+                    // Label + subtitle, no background.
+                    let text_x = px_icon + pill + self.s(12.0);
                     draw_text(
                         cr,
                         category.label(),
-                        &theme.fonts.family.title,
+                        &theme.fonts.family.main,
                         self.fs(theme.fonts.size.normal),
-                        pango::Weight::Semibold,
+                        if active { pango::Weight::Semibold } else { pango::Weight::Normal },
                         theme.colors.on_layer1,
                         1.0,
-                        nav_x + self.s(62.0),
-                        nav_y + self.s(12.0),
-                        Some(nav_w - self.s(90.0)),
+                        text_x,
+                        nav_y + self.s(10.0),
+                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
                         true,
                     );
                     draw_text(
@@ -707,22 +727,13 @@ impl Module for Settings {
                         self.fs(theme.fonts.size.smallest),
                         pango::Weight::Normal,
                         theme.colors.on_layer1,
-                        0.6,
-                        nav_x + self.s(62.0),
-                        nav_y + self.s(34.0),
-                        Some(nav_w - self.s(90.0)),
+                        0.55,
+                        text_x,
+                        nav_y + self.s(28.0),
+                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
                         true,
                     );
-                    draw_icon(
-                        cr,
-                        theme,
-                        "chevron_right",
-                        self.s(18.0),
-                        theme.colors.on_layer1,
-                        0.4,
-                        nav_x + nav_w - self.s(20.0),
-                        nav_y + row_h / 2.0,
-                    );
+
                     self.hits.push(Hit {
                         x: nav_x,
                         y: nav_y,
@@ -730,7 +741,7 @@ impl Module for Settings {
                         h: row_h,
                         action: Action::SelectCategory(category),
                     });
-                    nav_y += row_h + self.s(8.0);
+                    nav_y += row_h + self.s(4.0);
                 }
             }
             Some(category) => {
@@ -791,17 +802,21 @@ impl Module for Settings {
                 for page in category.pages() {
                     let selected = page == self.page;
                     let hovered = self.hovered == Some(Action::SelectPage(page));
-                    // Android-style: selected = strong tint, hover = soft tint.
-                    let bg = if selected {
-                        theme.colors.primary_container
+
+                    let pill = self.s(32.0);
+                    let px_icon = nav_x + self.s(8.0);
+                    let py_icon = nav_y + (row_h - pill) / 2.0;
+                    let pill_fill = if selected {
+                        theme.colors.secondary_container
                     } else if hovered {
-                        theme.colors.layer2_hover
+                        theme.colors.layer1_hover
                     } else {
-                        theme.colors.layer1_base
+                        theme.colors.layer1_hover.transparentize(1.0)
                     };
-                    fill_rounded(cr, nav_x, nav_y, nav_w, row_h, theme.rounding.normal as f64, bg);
-                    let fg = if selected {
-                        theme.colors.on_primary_container
+                    fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+
+                    let icon_color = if selected {
+                        theme.colors.on_secondary_container
                     } else {
                         theme.colors.on_layer1
                     };
@@ -809,39 +824,41 @@ impl Module for Settings {
                         cr,
                         theme,
                         page.icon(),
-                        self.s(19.0),
-                        fg,
-                        1.0,
-                        nav_x + self.s(24.0),
-                        nav_y + row_h / 2.0,
+                        self.s(18.0),
+                        icon_color,
+                        if selected || hovered { 1.0 } else { 0.92 },
+                        px_icon + pill / 2.0,
+                        py_icon + pill / 2.0,
                     );
+
+                    let text_x = px_icon + pill + self.s(12.0);
                     draw_text(
                         cr,
                         page.label(),
                         &theme.fonts.family.main,
-                        self.fs(theme.fonts.size.normal),
-                        if selected { pango::Weight::Semibold } else { pango::Weight::Medium },
-                        fg,
+                        self.fs(theme.fonts.size.small),
+                        if selected { pango::Weight::Semibold } else { pango::Weight::Normal },
+                        theme.colors.on_layer1,
                         1.0,
-                        nav_x + self.s(44.0),
-                        nav_y + self.s(8.0),
-                        Some(nav_w - self.s(56.0)),
+                        text_x,
+                        nav_y + self.s(7.0),
+                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
                         true,
                     );
-                    // One-line hint under the title.
                     draw_text(
                         cr,
                         page.description(),
                         &theme.fonts.family.main,
                         self.fs(theme.fonts.size.smallest),
                         pango::Weight::Normal,
-                        fg,
-                        0.55,
-                        nav_x + self.s(44.0),
-                        nav_y + self.s(26.0),
-                        Some(nav_w - self.s(56.0)),
+                        theme.colors.on_layer1,
+                        0.5,
+                        text_x,
+                        nav_y + self.s(25.0),
+                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
                         true,
                     );
+
                     self.hits.push(Hit {
                         x: nav_x,
                         y: nav_y,
@@ -988,9 +1005,9 @@ impl Module for Settings {
             Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
-            Page::Network => cy = self.draw_network(cr, theme, cx, cy, cw),
+            Page::Connections => cy = self.draw_network(cr, theme, cx, cy, cw),
             Page::Hyprland => cy = self.draw_hyprland(cr, theme, cx, cy, cw),
-            Page::Updates => cy = self.draw_updates(cr, theme, cx, cy, cw),
+            Page::ShellUpdates | Page::SystemUpdates => cy = self.draw_updates(cr, theme, cx, cy, cw),
             Page::About => cy = self.draw_about(cr, theme, cx, cy, cw),
             }
         }
@@ -1012,26 +1029,8 @@ impl Module for Settings {
             fill_rounded(cr, track_x, thumb_y, track_w, thumb_h, track_w / 2.0, theme.colors.primary);
         }
 
-        // Footer: save button + status.
-        let save_w = self.s(120.0);
-        let save_x = px + panel_w - save_w - self.s(24.0);
+        // Footer: status only. Every control saves itself automatically.
         let save_y = py + panel_h - self.s(52.0);
-        fill_rounded(cr, save_x, save_y, save_w, self.s(36.0), theme.rounding.small as f64, theme.colors.primary);
-        let (tw, th) = measure_text("Guardar", &theme.fonts.family.main, self.fs(theme.fonts.size.normal), pango::Weight::Medium);
-        draw_text(
-            cr,
-            "Guardar",
-            &theme.fonts.family.main,
-            self.fs(theme.fonts.size.normal),
-            pango::Weight::Medium,
-            theme.colors.on_primary,
-            1.0,
-            save_x + (save_w - tw) / 2.0,
-            save_y + (self.s(36.0) - th) / 2.0,
-            None,
-            false,
-        );
-        self.hits.push(Hit { x: save_x, y: save_y, w: save_w, h: self.s(36.0), action: Action::Save });
 
         if !self.status.is_empty() {
             draw_text(
@@ -1233,6 +1232,26 @@ impl Module for Settings {
                                 .args(["radio", "wifi", if on { "off" } else { "on" }])
                                 .output();
                         }
+                        Action::ToggleHotspot => {
+                            // Intentionally NOT implemented: creating an AP
+                            // profile from here left wlan0 stuck in AP mode and
+                            // killed the WiFi. Use nmcli in a terminal with
+                            // `nmcli device wifi hotspot` if you really need it.
+                            self.status =
+                                "Hotspot: usar «nmcli device wifi hotspot» en la terminal".into();
+                        }
+                        Action::ConnectWifi(ssid) => {
+                            let _ = std::process::Command::new("nmcli")
+                                .args(["dev", "wifi", "connect", &ssid])
+                                .output();
+                            self.status = format!("Conectando a {ssid}…");
+                        }
+                        Action::ConnectBt(mac) => {
+                            let _ = std::process::Command::new("bluetoothctl")
+                                .args(["connect", &mac])
+                                .output();
+                            self.status = format!("Conectando a {mac}…");
+                        }
                         Action::ToggleBluetooth => {
                             let on = std::process::Command::new("bluetoothctl")
                                 .arg("show")
@@ -1302,8 +1321,11 @@ impl Module for Settings {
                             self.status = "Hyprland recargado".into();
                         }
                         slider => {
-                            // Apply immediately so a plain click (no drag)
-                            // still moves the slider, then keep dragging.
+                            // Capture the track now: `tracks` is rebuilt every
+                            // frame and would otherwise be empty mid-drag.
+                            self.drag_track =
+                                self.tracks.get(&format!("{slider:?}")).copied();
+                            // Apply immediately so a plain click also moves it.
                             self.apply_slider(&slider, x);
                             self.dragging = Some(slider);
                         }
@@ -1358,6 +1380,9 @@ impl Module for Settings {
             }
             ModuleEvent::PointerRelease(..) => {
                 if self.dragging.take().is_some() {
+                    self.drag_track = None;
+                    // Drag finished: persist once and notify the modules.
+                    self.apply_live();
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1386,14 +1411,54 @@ impl Settings {
             return self.draw_picker(cr, theme, x, y, w);
         }
         let mut cy = y;
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de interfaz", (self.config.personalization.ui_scale - 0.5) / 1.5, Action::SliderUiScale);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Transparencia activada", self.config.personalization.transparency.enabled, Action::ToggleTransparency);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Transparencia del fondo", self.config.personalization.transparency.background_transparency, Action::SliderBackground);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Transparencia del contenido", self.config.personalization.transparency.content_transparency, Action::SliderContent);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de redondeo", (self.config.personalization.rounding.scale - 0.5) / 1.5, Action::SliderRounding);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de tamaños", (self.config.personalization.sizes.scale - 0.5) / 1.5, Action::SliderSizes);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Escala de fuentes", (self.config.personalization.fonts.scale - 0.5) / 1.5, Action::SliderFonts);
-        cy = self.draw_slider(cr, theme, x, cy, w, "Velocidad de animación", self.config.personalization.animation.speed / 2.0, Action::SliderAnimation);
+
+        // GLOBAL: un solo interruptor decide si la transparencia es común a
+        // toda la shell o se ajusta componente a componente.
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Transparencia global",
+            self.config.personalization.transparency_global,
+            Action::ToggleTransparencyGlobal,
+        );
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Transparencia activada",
+            self.config.personalization.transparency.enabled,
+            Action::ToggleTransparency,
+        );
+        if self.config.personalization.transparency_global {
+            cy = self.draw_slider(
+                cr, theme, x, cy, w,
+                "Transparencia",
+                self.config.personalization.transparency.content_transparency,
+                Action::SliderContent,
+            );
+        } else {
+            // DETALLADA: un slider por componente.
+            for name in maple_theme::COMPONENTS {
+                let ov = self
+                    .config
+                    .personalization
+                    .components
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                let t = ov
+                    .transparency
+                    .unwrap_or(self.config.personalization.transparency.content_transparency);
+                cy = self.draw_slider(
+                    cr,
+                    theme,
+                    x,
+                    cy,
+                    w,
+                    &format!("Transparencia de {name}"),
+                    t,
+                    Action::SliderComponentTransparency(name.to_string()),
+                );
+            }
+        }
+        cy += self.s(10.0);
 
         // Color swatches.
         let swatches: [(&str, &str); 6] = [
@@ -1795,7 +1860,7 @@ impl Settings {
     fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
 
-        // Real WiFi toggle (nmcli radio wifi).
+        // --- WiFi ---
         let wifi_on = std::process::Command::new("nmcli")
             .args(["radio", "wifi"])
             .output()
@@ -1803,7 +1868,60 @@ impl Settings {
             .unwrap_or(false);
         cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", wifi_on, Action::ToggleWifi);
 
-        // Real Bluetooth toggle (bluetoothctl show).
+        // Hotspot toggle: read the real state from NetworkManager, not a
+        // local guess (an already-active AP blocks WiFi scanning).
+        let hotspot_on = std::process::Command::new("nmcli")
+            .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.starts_with("MapleHotspot") || l == "Hotspot:wifi")
+            })
+            .unwrap_or(false);
+        self.hotspot_active = hotspot_on;
+        cy = self.draw_toggle(
+            cr, theme, x, cy, w,
+            "Punto de acceso (hotspot)",
+            hotspot_on,
+            Action::ToggleHotspot,
+        );
+
+        if wifi_on {
+            cy = self.section_label(cr, theme, x, cy, w, "Redes disponibles");
+            // Fetch the list once per redraw (nmcli is fast enough here).
+            if let Ok(out) = std::process::Command::new("nmcli")
+                .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"])
+                .output()
+            {
+                let mut seen = std::collections::HashSet::new();
+                let mut shown = 0;
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let parts: Vec<&str> = line.split(':').collect();
+                    if parts.len() < 4 {
+                        continue;
+                    }
+                    let ssid = parts[1].trim().to_string();
+                    if ssid.is_empty() || !seen.insert(ssid.clone()) {
+                        continue;
+                    }
+                    if shown >= 8 {
+                        break;
+                    }
+                    shown += 1;
+                    let active = parts[0].trim() == "*";
+                    let signal: u8 = parts[2].trim().parse().unwrap_or(0);
+                    let secured = !parts[3].trim().is_empty() && parts[3].trim() != "--";
+                    cy = self.draw_net_row(cr, theme, x, cy, w, &ssid, signal, secured, active, Action::ConnectWifi(ssid.clone()));
+                }
+                if shown == 0 {
+                    cy = self.draw_info(cr, theme, x, cy, w, "Sin redes detectadas");
+                }
+            }
+        }
+
+        // --- Bluetooth ---
+        cy += self.s(12.0);
         let bt_on = std::process::Command::new("bluetoothctl")
             .arg("show")
             .output()
@@ -1811,34 +1929,167 @@ impl Settings {
             .unwrap_or(false);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", bt_on, Action::ToggleBluetooth);
 
-        // Active connections.
+        if bt_on {
+            // Connected first, then paired devices (Android ordering).
+            let connected = std::process::Command::new("bluetoothctl")
+                .args(["devices", "Connected"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+
+            cy = self.section_label(cr, theme, x, cy, w, "Dispositivos");
+            let mut shown = 0;
+            // Paired devices.
+            let paired = std::process::Command::new("bluetoothctl")
+                .args(["devices", "Paired"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            for line in paired.lines() {
+                if shown >= 6 {
+                    break;
+                }
+                let mut it = line.splitn(3, ' ');
+                let _ = it.next();
+                let Some(mac) = it.next() else { continue };
+                let name = it.next().unwrap_or(mac).to_string();
+                let is_conn = connected.contains(mac);
+                shown += 1;
+                cy = self.draw_net_row(
+                    cr, theme, x, cy, w, &name, 0, false, is_conn,
+                    Action::ConnectBt(mac.to_string()),
+                );
+            }
+            if shown == 0 {
+                cy = self.draw_info(
+                    cr, theme, x, cy, w,
+                    "Sin dispositivos emparejados. Usa «bluetoothctl scan on» para buscar.",
+                );
+            }
+        }
+
+        // Active connections summary.
         if let Ok(out) = std::process::Command::new("nmcli")
             .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"])
             .output()
         {
+            cy += self.s(10.0);
+            cy = self.section_label(cr, theme, x, cy, w, "Conexiones activas");
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let parts: Vec<&str> = line.split(':').collect();
                 if parts.len() < 3 {
                     continue;
                 }
                 let text = format!("{} · {} · {}", parts[0], parts[1], parts[2]);
-                draw_text(
-                    cr,
-                    &text,
-                    &theme.fonts.family.main,
-                    self.fs(theme.fonts.size.small),
-                    pango::Weight::Normal,
-                    theme.colors.on_layer1,
-                    0.85,
-                    x,
-                    cy,
-                    Some(w),
-                    true,
-                );
-                cy += self.s(22.0);
+                cy = self.draw_info(cr, theme, x, cy, w, &text);
             }
         }
-        cy + self.s(16.0)
+        cy
+    }
+
+    /// Small section heading.
+    fn section_label(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, text: &str) -> f64 {
+        draw_text(
+            cr,
+            text,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.smallest),
+            pango::Weight::Bold,
+            theme.colors.on_layer1,
+            0.55,
+            x,
+            y,
+            Some(w),
+            true,
+        );
+        y + self.s(20.0)
+    }
+
+    /// One informational line.
+    fn draw_info(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, text: &str) -> f64 {
+        draw_text(
+            cr,
+            text,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.8,
+            x,
+            y,
+            Some(w),
+            true,
+        );
+        y + self.s(22.0)
+    }
+
+    /// A clickable network/device row.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_net_row(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        name: &str,
+        signal: u8,
+        secured: bool,
+        active: bool,
+        action: Action,
+    ) -> f64 {
+        let row_h = self.s(44.0);
+        let hovered = self.hovered.as_ref() == Some(&action);
+        let bg = if active {
+            theme.colors.primary_container
+        } else if hovered {
+            theme.colors.layer2_hover
+        } else {
+            theme.colors.layer1_base
+        };
+        fill_rounded(cr, x, y, w, row_h, theme.rounding.small as f64, bg);
+
+        let fg = if active {
+            theme.colors.on_primary_container
+        } else {
+            theme.colors.on_layer1
+        };
+        draw_icon(cr, theme, "wifi", self.s(16.0), fg, 0.9, x + self.s(18.0), y + row_h / 2.0);
+        draw_text(
+            cr,
+            name,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            fg,
+            1.0,
+            x + self.s(36.0),
+            y + self.s(12.0),
+            Some(w - self.s(110.0)),
+            true,
+        );
+        // Signal strength + lock on the right.
+        if signal > 0 {
+            let txt = format!("{signal}%");
+            draw_text(
+                cr,
+                &txt,
+                &theme.fonts.family.numbers,
+                self.fs(theme.fonts.size.smallest),
+                pango::Weight::Normal,
+                fg,
+                0.6,
+                x + w - self.s(58.0),
+                y + self.s(13.0),
+                None,
+                false,
+            );
+        }
+        if secured {
+            draw_icon(cr, theme, "lock", self.s(13.0), fg, 0.6, x + w - self.s(24.0), y + row_h / 2.0);
+        }
+        self.hits.push(Hit { x, y, w, h: row_h, action });
+        y + row_h + self.s(4.0)
     }
 
     /// Actualizaciones.
@@ -2244,8 +2495,15 @@ impl Settings {
         let knob = self.s(18.0);
         let kx = x + w * v as f64 - knob / 2.0;
         fill_rounded(cr, kx, track_y + track_h / 2.0 - knob / 2.0, knob, knob, knob / 2.0, theme.colors.primary);
-        // Record the track geometry keyed by action so the drag maps correctly.
-        self.hits.push(Hit { x, y: track_y - self.s(8.0), w, h: track_h + self.s(16.0), action: action.clone() });
+        // The whole row is clickable (label + value + track), not just the
+        // 26px track: clicking the label must move the slider too.
+        self.hits.push(Hit {
+            x: x - self.s(8.0),
+            y: y - self.s(6.0),
+            w: w + self.s(16.0),
+            h: self.s(62.0),
+            action: action.clone(),
+        });
         self.tracks.insert(format!("{action:?}"), (x, w));
         y + self.s(62.0)
     }

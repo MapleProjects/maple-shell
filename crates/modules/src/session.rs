@@ -1,6 +1,6 @@
 //! Session menu module (power button): lock, logout, suspend, reboot, shutdown.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded};
 use maple_core::{Flow, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -97,7 +97,6 @@ impl Module for SessionMenu {
         let h = size.height as f64;
         let radius = theme.rounding.large as f64;
         fill_rounded(cr, 0.0, 0.0, w, h, radius, theme.colors.layer1);
-        stroke_rounded(cr, 0.0, 0.0, w, h, radius, 1.0, theme.colors.layer0_border);
 
         let row_h = theme.px(56.0);
         let mut y = 12.0;

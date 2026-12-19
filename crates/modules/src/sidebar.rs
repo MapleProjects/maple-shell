@@ -2,7 +2,7 @@
 //! volume/brightness sliders and a notifications list. Painted with the shared
 //! theme tokens, matching end4-pC's sidebar layout.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text};
 use maple_core::{Flow, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -165,16 +165,6 @@ impl Module for Sidebar {
 
         // Panel background (layer 0, same as end4-pC sidebar).
         fill_rounded(cr, margin, margin, w - margin * 2.0, h - margin * 2.0, radius, theme.colors.layer0);
-        stroke_rounded(
-            cr,
-            margin,
-            margin,
-            w - margin * 2.0,
-            h - margin * 2.0,
-            radius,
-            1.0,
-            theme.colors.layer0_border.transparentize(0.8),
-        );
 
         let pad = 10.0;
         let inner_x = margin + pad;
@@ -243,16 +233,6 @@ impl Module for Sidebar {
             };
             fill_rounded(cr, tx, ty, tile_w, tile_h, theme.rounding.normal as f64, bg);
             if hovered {
-                stroke_rounded(
-                    cr,
-                    tx,
-                    ty,
-                    tile_w,
-                    tile_h,
-                    theme.rounding.normal as f64,
-                    1.5,
-                    theme.colors.primary,
-                );
             }
             let fg = if *on { theme.colors.on_primary_container } else { theme.colors.on_layer1 };
             draw_icon(cr, theme, icon, 22.0, fg, 1.0, tx + 26.0, ty + 24.0);

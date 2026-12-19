@@ -2,7 +2,7 @@
 //! resource ring is clicked. CPU, RAM, swap, disk, temperature and the top
 //! processes by CPU.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, paint_progress, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, paint_progress};
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -96,7 +96,6 @@ impl Module for ResourcesPanel {
         let px = margin;
         let pw = w - margin * 2.0;
         fill_rounded(cr, px, margin, pw, h - margin * 2.0, radius, theme.colors.layer1_base);
-        stroke_rounded(cr, px, margin, pw, h - margin * 2.0, radius, 1.0, theme.colors.layer0_border);
 
         let mut y = margin + theme.px(14.0);
         let x = px + theme.px(16.0);

@@ -25,8 +25,7 @@
 
 use maple_core::render::{
     draw_icon, draw_text, fill_rounded, measure_text, paint_circular_outline,
-    paint_circular_progress, stroke_rounded,
-};
+    paint_circular_progress, };
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -50,7 +49,7 @@ pub fn spec() -> maple_core::Spec {
     )
     .size(Some(width), None)
     .exclusive_zone(width as i32)
-    .tick(Duration::from_secs(1))
+    .tick(Duration::from_millis(16))
     .topics(&[
         "hyprland.",
         "resources.",
@@ -207,6 +206,13 @@ impl Module for Bar {
         self.state.clock_minute = current_minute();
         self.state.clock_date = current_date();
         let _ = theme;
+        // Place the indicator on the active workspace without animating in.
+        let ws = self.state.active_workspace.max(1);
+        let shown = self.config.workspaces.shown.max(1) as i64;
+        let group = (ws - 1) / shown;
+        let first = group * shown + 1;
+        self.indicator_slot = (ws - first).max(0) as f64;
+        self.indicator_target = self.indicator_slot;
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
@@ -293,16 +299,6 @@ impl Module for Bar {
                 // The active pill is drawn once, after the loop, at the
                 // animated slot so it slides between workspaces.
                 if ws_hovered {
-                    stroke_rounded(
-                        cr,
-                        cx - pill / 2.0,
-                        cy - pill / 2.0,
-                        pill,
-                        pill,
-                        theme.rounding.full as f64,
-                        2.0,
-                        theme.colors.on_primary,
-                    );
                 }
             } else if ws_hovered {
                 // Hover on an inactive workspace: visible container + ring.
@@ -314,16 +310,6 @@ impl Module for Bar {
                     pill,
                     theme.rounding.full as f64,
                     theme.colors.layer2_hover,
-                );
-                stroke_rounded(
-                    cr,
-                    cx - pill / 2.0,
-                    cy - pill / 2.0,
-                    pill,
-                    pill,
-                    theme.rounding.full as f64,
-                    1.5,
-                    theme.colors.primary,
                 );
             } else if !ws.classes.is_empty() {
                 // Occupied but inactive: subtle container behind the icon.
@@ -683,17 +669,30 @@ impl Module for Bar {
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::Tick => {
-                self.state.clock_hour = current_hour();
-                self.state.clock_minute = current_minute();
-                self.state.clock_date = current_date();
-                // Slide the indicator towards its target (ease-out).
+                // Clock only changes once a minute; only touch it then.
+                let h = current_hour();
+                let m = current_minute();
+                let mut dirty = false;
+                if h != self.state.clock_hour || m != self.state.clock_minute {
+                    self.state.clock_hour = h;
+                    self.state.clock_minute = m;
+                    self.state.clock_date = current_date();
+                    dirty = true;
+                }
+                // Slide the indicator towards its target (ease-out, 60 fps).
                 let diff = self.indicator_target - self.indicator_slot;
                 if diff.abs() > 0.01 {
-                    self.indicator_slot += diff * 0.35;
-                } else {
+                    self.indicator_slot += diff * 0.30;
+                    dirty = true;
+                } else if self.indicator_slot != self.indicator_target {
                     self.indicator_slot = self.indicator_target;
+                    dirty = true;
                 }
-                Flow::Redraw
+                if dirty {
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
+                }
             }
             ModuleEvent::Bus(msg) => match msg.topic.as_str() {
                 "hyprland.workspaces" => {
@@ -884,7 +883,11 @@ impl Module for Bar {
                         return Flow::Idle;
                     }
                 }
-                let idx = Some((y / 28.0) as usize);
+                // Hit-test against the real workspace rects recorded in draw().
+                let idx = self
+                    .ws_hits
+                    .iter()
+                    .position(|(hx, hy, hw, hh, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh);
                 if idx != self.hovered {
                     self.hovered = idx;
                     Flow::Redraw

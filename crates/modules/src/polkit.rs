@@ -2,7 +2,7 @@
 //! Registers as the polkit agent and shows a password prompt when an
 //! application requests authorization.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text};
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -68,7 +68,6 @@ impl Module for Polkit {
         let dy = (h - dh) / 2.0;
         let radius = theme.rounding.large as f64;
         fill_rounded(cr, dx, dy, dw, dh, radius, theme.colors.layer1_base);
-        stroke_rounded(cr, dx, dy, dw, dh, radius, 1.0, theme.colors.layer0_border);
 
         // Header.
         draw_icon(cr, theme, "admin_panel_settings", theme.px(28.0), theme.colors.primary, 1.0, dx + theme.px(34.0), dy + theme.px(34.0));

@@ -1,7 +1,7 @@
 //! Media controls module: floating player card with album art, title, artist,
 //! transport controls and a progress bar. Painted with the shared theme.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, paint_progress, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, paint_progress};
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -74,7 +74,6 @@ impl Module for MediaControls {
 
         // Card.
         fill_rounded(cr, 0.0, 0.0, w, h, radius, theme.colors.layer1);
-        stroke_rounded(cr, 0.0, 0.0, w, h, radius, 1.0, theme.colors.layer0_border);
 
         // Album art placeholder (rounded square on the left).
         let art = h - theme.px(24.0);

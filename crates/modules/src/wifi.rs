@@ -1,7 +1,7 @@
 //! Wi-Fi menu module: lists access points from the `network.wifi_list` topic
 //! and connects/disconnects through `nmcli`. Painted with the shared theme.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded};
 use maple_core::{Flow, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -80,7 +80,6 @@ impl Module for WifiMenu {
 
         // Panel.
         fill_rounded(cr, 0.0, 0.0, w, h, radius, theme.colors.layer1);
-        stroke_rounded(cr, 0.0, 0.0, w, h, radius, 1.0, theme.colors.layer0_border);
 
         // Header.
         draw_icon(cr, theme, "wifi", 22.0, theme.colors.on_layer1, 1.0, 28.0, 30.0);

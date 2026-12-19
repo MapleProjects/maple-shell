@@ -1,7 +1,7 @@
 //! Wallpaper selector module: grid of wallpapers painted with the shared
 //! theme tokens.
 
-use maple_core::render::{draw_text, fill_rounded, stroke_rounded};
+use maple_core::render::{draw_text, fill_rounded};
 use maple_core::{Flow, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -92,16 +92,6 @@ impl Module for Wallpaper {
                 theme.colors.layer2
             };
             fill_rounded(cr, x, y, card_w, card_h, radius, bg);
-            stroke_rounded(
-                cr,
-                x,
-                y,
-                card_w,
-                card_h,
-                radius,
-                if selected { 2.0 } else { 1.0 },
-                if selected { theme.colors.primary } else { theme.colors.layer0_border },
-            );
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())

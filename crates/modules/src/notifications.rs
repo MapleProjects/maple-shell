@@ -7,7 +7,7 @@
 //! disk (`$XDG_STATE_HOME/maple-shell/notifications.json`) so the sidebar can
 //! list past notifications.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded};
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -343,7 +343,6 @@ impl Module for Notifications {
                 theme.colors.layer2
             };
             fill_rounded(cr, margin + slide as f64, y, card_w, card_h, radius, bg);
-            stroke_rounded(cr, margin + slide as f64, y, card_w, card_h, radius, 1.0, theme.colors.layer0_border);
 
             // Accent bar by urgency.
             let accent = match n.urgency {

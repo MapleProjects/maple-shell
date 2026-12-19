@@ -4,7 +4,7 @@
 //! search field that filters them by title/class. Typing also searches the
 //! clipboard history and emoji names.
 
-use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, stroke_rounded};
+use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text};
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -126,7 +126,6 @@ impl Module for Overview {
         let sb_x = (w - sb_w) / 2.0;
         let sb_y = theme.px(48.0);
         fill_rounded(cr, sb_x, sb_y, sb_w, sb_h, theme.rounding.large as f64, theme.colors.layer1_base);
-        stroke_rounded(cr, sb_x, sb_y, sb_w, sb_h, theme.rounding.large as f64, 1.0, theme.colors.layer0_border);
         draw_icon(cr, theme, "search", theme.px(20.0), theme.colors.on_layer1, 0.7, sb_x + theme.px(26.0), sb_y + sb_h / 2.0);
         let placeholder = if self.query.is_empty() { "Buscar ventanas, portapapeles…" } else { &self.query };
         draw_text(
@@ -161,18 +160,8 @@ impl Module for Overview {
             if y + card_h > h - theme.px(40.0) {
                 break;
             }
-            let selected = i == self.selected;
+            let _selected = i == self.selected;
             fill_rounded(cr, x, y, card_w, card_h, radius, theme.colors.layer2);
-            stroke_rounded(
-                cr,
-                x,
-                y,
-                card_w,
-                card_h,
-                radius,
-                if selected { 2.0 } else { 1.0 },
-                if selected { theme.colors.primary } else { theme.colors.layer0_border },
-            );
             // App icon.
             draw_icon(cr, theme, "window", theme.px(22.0), theme.colors.on_layer2, 0.6, x + theme.px(24.0), y + theme.px(24.0));
             // Title.
