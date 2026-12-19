@@ -55,12 +55,34 @@ fn publish_active_workspace(client: &mut Option<Client>) {
 }
 
 /// Publish the window list (class + workspace) so the bar can render app icons
-/// per workspace, plus whether a fullscreen window is focused (the bar hides
-/// itself in that case, like end4-pC does).
+/// per workspace, plus which monitors own a fullscreen window.
+///
+/// `hyprland.fullscreen` carries two things:
+///   * `active`   — some focused window is fullscreen (popups hide on this).
+///   * `monitors` — names of the outputs that currently show a fullscreen
+///                  window. Multi-output modules (bar, sidedock, corners) hide
+///                  ONLY on those screens: a game on HDMI-A-1 must not blank
+///                  the bar on the laptop panel.
 fn publish_clients(client: &mut Option<Client>) {
     let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() else { return };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return };
     let Some(arr) = v.as_array() else { return };
+
+    // Monitor index -> output name. `clients -j` reports `monitor` as an index
+    // into the `monitors -j` array, not as a name.
+    let monitor_names: Vec<String> = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|m| {
+            m.as_array().map(|a| {
+                a.iter()
+                    .map(|x| x["name"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
 
     // Which window is focused RIGHT NOW. `fullscreen` must describe the
     // focused window only: a fullscreen game sitting on another workspace used
@@ -75,6 +97,7 @@ fn publish_clients(client: &mut Option<Client>) {
 
     let mut windows = Vec::new();
     let mut fullscreen = false;
+    let mut fullscreen_monitors: Vec<String> = Vec::new();
     for c in arr {
         let class = c["class"].as_str().unwrap_or("").to_string();
         let ws = c["workspace"]["id"].as_i64().unwrap_or(0);
@@ -88,6 +111,17 @@ fn publish_clients(client: &mut Option<Client>) {
             .unwrap_or(false);
         if fs && is_focused {
             fullscreen = true;
+        }
+        // Per-monitor: ANY fullscreen window blanks the shell on its own
+        // screen, focused or not. That is what makes a game on the TV leave
+        // the laptop panel usable.
+        if fs {
+            let idx = c["monitor"].as_i64().unwrap_or(-1);
+            if let Some(name) = usize::try_from(idx).ok().and_then(|i| monitor_names.get(i)) {
+                if !name.is_empty() && !fullscreen_monitors.contains(name) {
+                    fullscreen_monitors.push(name.clone());
+                }
+            }
         }
         windows.push(serde_json::json!({
             "class": class,
@@ -106,7 +140,11 @@ fn publish_clients(client: &mut Option<Client>) {
         }));
     }
     publish(client, "hyprland.clients", serde_json::json!(windows));
-    publish(client, "hyprland.fullscreen", serde_json::json!({ "active": fullscreen }));
+    publish(
+        client,
+        "hyprland.fullscreen",
+        serde_json::json!({ "active": fullscreen, "monitors": fullscreen_monitors }),
+    );
 }
 
 pub fn run() {

@@ -49,6 +49,9 @@ pub fn spec() -> maple_core::Spec {
     )
     .size(Some(width), None)
     .exclusive_zone(width as i32)
+    // One surface per connected output: the bar must appear on every screen,
+    // not only on whichever one the compositor picks.
+    .multi_output(true)
     .tick(Duration::from_millis(16))
     .topics(&[
         "hyprland.",
@@ -104,6 +107,9 @@ struct BarState {
     kb_layout: String,
     /// True when a fullscreen window is focused: the bar hides itself.
     fullscreen: bool,
+    /// Outputs that currently show a fullscreen window. The bar hides only on
+    /// those screens, so a game on the TV leaves the laptop panel usable.
+    fullscreen_monitors: Vec<String>,
     /// StatusNotifierItems registered by background apps (Discord, Telegram,
     /// ZapZap…). The bar had no tray at all, so those apps were unreachable.
     tray: Vec<TrayItem>,
@@ -137,6 +143,28 @@ pub struct Bar {
     indicator_slot: f64,
     /// Target slot the indicator is animating towards.
     indicator_target: f64,
+    /// Leading edge of the active indicator (fast follower, end4-pC's `idx1`).
+    ind_lead: f64,
+    /// Trailing edge of the active indicator (slow follower, end4-pC's `idx2`).
+    /// The gap between lead and trail is what makes the pill stretch like a
+    /// liquid while it travels between two slots.
+    ind_trail: f64,
+    /// Leading edge of the hover indicator.
+    hover_lead: f64,
+    /// Trailing edge of the hover indicator.
+    hover_trail: f64,
+    /// Hover overlay opacity 0..1 (end4-pC's StateLayer hover = 0.08).
+    hover_alpha: f64,
+    /// Target opacity for the hover overlay.
+    hover_alpha_target: f64,
+    /// Output the pointer is currently over (empty = unknown). The hover
+    /// overlay is painted only on that screen.
+    pointer_output: String,
+    /// Last tick instant, so the smoothing is frame-rate independent.
+    last_tick: Option<std::time::Instant>,
+    /// Animated occupancy per visible slot (0..1). Drives the merged runs so
+    /// they grow and shrink like a liquid instead of snapping.
+    occ: Vec<f64>,
     /// When the pointer entered the resource zone. `Some` while hovering; the
     /// popup opens after a short dwell, like end4-pC's hover popups.
     resources_hover_since: Option<std::time::Instant>,
@@ -198,7 +226,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, resources_hover_since: None, resources_opened_by_hover: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, ind_lead: 0.0, ind_trail: 0.0, hover_lead: 0.0, hover_trail: 0.0, hover_alpha: 0.0, hover_alpha_target: 0.0, pointer_output: String::new(), last_tick: None, occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -208,6 +236,84 @@ impl Bar {
             .find(|s| s.id == id)
             .map(|s| s.enabled)
             .unwrap_or(true)
+    }
+
+    /// True when the bar must stay invisible on this output.
+    fn hidden_on(&self, output: &str) -> bool {
+        if output.is_empty() {
+            // Single-surface fallback: fall back to the global flag.
+            return self.state.fullscreen;
+        }
+        self.state.fullscreen_monitors.iter().any(|m| m == output)
+    }
+
+    /// Advance every animation by `dt` seconds. Returns true when something
+    /// moved, so the caller knows it must repaint.
+    ///
+    /// The follower is an exponential approach with a time constant, which is
+    /// the frame-rate independent equivalent of end4-pC's `NumberAnimation`
+    /// with `Easing.OutSine`: fast at the start, asymptotic at the end, and
+    /// identical at 60 and 120 Hz.
+    fn animate(&mut self, dt: f64) -> bool {
+        let mut dirty = false;
+        // end4-pC's AnimatedTabIndexPair: the leading edge travels in 100 ms,
+        // the trailing edge in 300 ms. The gap between them is the stretch.
+        let lead_tau = 0.10;
+        let trail_tau = 0.30;
+        let eps = 0.0008;
+
+        let follow = |value: &mut f64, target: f64, tau: f64| -> bool {
+            let diff = target - *value;
+            if diff.abs() <= eps {
+                if *value != target {
+                    *value = target;
+                    return true;
+                }
+                return false;
+            }
+            // 1 - exp(-dt/tau): exact solution of the exponential follower.
+            let k = 1.0 - (-dt / tau).exp();
+            *value += diff * k;
+            true
+        };
+
+        let target = self.indicator_target;
+        dirty |= follow(&mut self.ind_lead, target, lead_tau);
+        dirty |= follow(&mut self.ind_trail, target, trail_tau);
+        // The old single follower is kept in sync for anything that reads it.
+        self.indicator_slot = self.ind_trail;
+
+        // Hover indicator: follows the hovered slot, or the active one when the
+        // pointer is not over a workspace (end4-pC does exactly this).
+        let hover_target = self
+            .hovered
+            .filter(|i| *i < self.config.workspaces.shown.max(1) as usize)
+            .map(|i| i as f64)
+            .unwrap_or(target);
+        dirty |= follow(&mut self.hover_lead, hover_target, lead_tau);
+        dirty |= follow(&mut self.hover_trail, hover_target, trail_tau);
+        dirty |= follow(&mut self.hover_alpha, self.hover_alpha_target, 0.12);
+
+        // Occupancy per slot: 0 = empty, 1 = occupied. Drives the merged runs.
+        let shown = self.config.workspaces.shown.max(1) as usize;
+        if self.occ.len() != shown {
+            self.occ.resize(shown, 0.0);
+        }
+        let group = ((self.state.active_workspace.max(1) - 1) / shown as i64) as i64;
+        let first = group * shown as i64 + 1;
+        for i in 0..shown {
+            let id = first + i as i64;
+            let occupied = self
+                .state
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| !w.classes.is_empty())
+                .unwrap_or(false);
+            let t = if occupied { 1.0 } else { 0.0 };
+            dirty |= follow(&mut self.occ[i], t, 0.16);
+        }
+        dirty
     }
 }
 
@@ -222,12 +328,26 @@ impl Module for Bar {
         Some((Some(width), None, zone))
     }
 
+    /// Per-output geometry: the exclusive zone is released only on the screens
+    /// that actually show a fullscreen window. A game on HDMI-A-1 must not
+    /// blank the bar on the laptop panel.
+    fn surface_size_for(
+        &self,
+        theme: &Theme,
+        output: &str,
+    ) -> Option<(Option<u32>, Option<u32>, i32)> {
+        let width = theme.pxi(theme.sizes.vertical_bar_width as f64);
+        let hidden = self.hidden_on(output);
+        let zone = if hidden { 0 } else { width as i32 };
+        Some((Some(width), None, zone))
+    }
+
     /// While a fullscreen window is focused the bar is click-through, so the
     /// pointer never gets stuck on the left edge during a game.
-    fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
+    fn input_region(&self, _theme: &Theme, size: SurfaceSize) -> InputRegion {
         // Hidden during fullscreen: no input either, so the game gets every
         // click on the left edge.
-        if self.state.fullscreen {
+        if self.hidden_on(size.output_name()) {
             InputRegion::Empty
         } else {
             InputRegion::Full
@@ -246,18 +366,29 @@ impl Module for Bar {
         let first = group * shown + 1;
         self.indicator_slot = (ws - first).max(0) as f64;
         self.indicator_target = self.indicator_slot;
+        // Snap every animated value to its target: a freshly spawned bar must
+        // not animate in from slot 0.
+        self.ind_lead = self.indicator_slot;
+        self.ind_trail = self.indicator_slot;
+        self.hover_lead = self.indicator_slot;
+        self.hover_trail = self.indicator_slot;
+        self.hover_alpha = 0.0;
+        self.hover_alpha_target = 0.0;
+        self.occ = vec![0.0; shown as usize];
+        self.last_tick = None;
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         // A fullscreen game owns the screen: paint nothing at all. Releasing
         // the exclusive zone was not enough — the bar kept drawing itself on
         // top of the game.
-        if self.state.fullscreen {
-            self.ws_hits.clear();
-            self.status_hits.clear();
-            self.tray_hits.clear();
-            self.launcher_hit = None;
-            self.resources_hit = None;
+        //
+        // Do NOT clear the hit rects here: `draw()` runs once per output and
+        // the rects are shared, so clearing them from the hidden screen wiped
+        // the ones the visible screen had just recorded and the hover/click
+        // targets disappeared. The hidden screen accepts no input anyway
+        // (`input_region` returns `Empty`), so stale rects are harmless.
+        if self.hidden_on(size.output_name()) {
             return;
         }
         // Scope the theme to this component: the per-component scale
@@ -421,6 +552,10 @@ impl Module for Bar {
         //   * active           -> a soft `primary_container` run
         //   * adjacent slots of the same kind merge into ONE rounded run, so
         //     two occupied workspaces side by side read as a single shape.
+        //
+        // Every extent below is driven by the ANIMATED occupancy (`self.occ`),
+        // not by the raw 0/1 state: that is what makes the run grow, shrink and
+        // slide like a liquid instead of teleporting between slots.
         if !ws_list.is_empty() {
             let slot_h = ws_button;
             let pill = theme.px(22.0);
@@ -440,21 +575,33 @@ impl Module for Bar {
                 .map(|ws| if ws.classes.is_empty() { 0 } else { 1 })
                 .collect();
 
-            // Walk the slots and emit one run per contiguous group of occupied
-            // slots, then overlay the active segment on top of that run.
-            let mut i = 0usize;
-            while i < kinds.len() {
-                if kinds[i] == 0 {
-                    i += 1;
+            // Union of the animated slot intervals, in slot units. A slot with
+            // occupancy `o` covers `[i, i + o]`, so a run's edges slide in and
+            // out smoothly and adjacent runs merge without any seam.
+            let mut runs: Vec<(f64, f64)> = Vec::new();
+            for (i, _) in kinds.iter().enumerate() {
+                let o = self.occ.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                if o <= 0.001 {
                     continue;
                 }
-                let start = i;
-                while i < kinds.len() && kinds[i] == 1 {
-                    i += 1;
+                let a = i as f64;
+                let b = a + o;
+                match runs.last_mut() {
+                    // Touching or overlapping the previous run: extend it.
+                    Some(last) if a <= last.1 + 0.001 => {
+                        if b > last.1 {
+                            last.1 = b;
+                        }
+                    }
+                    _ => runs.push((a, b)),
                 }
-                let end = i; // exclusive
-                let top = base_y + start as f64 * slot_h + margin;
-                let len = (end - start) as f64 * slot_h - (slot_h - pill);
+            }
+            for (a, b) in runs {
+                let top = base_y + a * slot_h + margin;
+                let len = (b - a) * slot_h - (slot_h - pill);
+                if len <= 0.5 {
+                    continue;
+                }
                 fill_rounded(
                     cr,
                     cx - pill / 2.0,
@@ -464,50 +611,52 @@ impl Module for Bar {
                     pill / 2.0,
                     theme.colors.secondary_container,
                 );
-
-                // Active segment: a softer tint drawn INSIDE the run, inset so
-                // the run's silhouette is untouched.
-                let active_idx = ws_list
-                    .iter()
-                    .take(shown)
-                    .position(|ws| ws.active || ws.id == self.state.active_workspace);
-                if let Some(a) = active_idx {
-                    if a >= start && a < end {
-                        let inset = theme.px(2.0);
-                        let a_top = base_y + a as f64 * slot_h + margin + inset;
-                        let a_len = pill - inset * 2.0;
-                        fill_rounded(
-                            cr,
-                            cx - pill / 2.0 + inset,
-                            a_top,
-                            pill - inset * 2.0,
-                            a_len,
-                            (pill - inset * 2.0) / 2.0,
-                            theme.colors.primary_container,
-                        );
-                    }
-                }
             }
 
-            // The active workspace may be EMPTY: it still needs its own marker,
-            // otherwise there is no feedback about where the user is.
-            let active_idx = ws_list
-                .iter()
-                .take(shown)
-                .position(|ws| ws.active || ws.id == self.state.active_workspace);
-            if let Some(a) = active_idx {
-                if kinds.get(a).copied().unwrap_or(0) == 0 {
-                    let top = base_y + a as f64 * slot_h + margin;
-                    fill_rounded(
-                        cr,
-                        cx - pill / 2.0,
-                        top,
-                        pill,
-                        pill,
-                        pill / 2.0,
-                        theme.colors.primary_container,
-                    );
-                }
+            // ---- Active indicator: a trailing pill ----
+            //
+            // end4-pC's `TrailingIndicator`: two followers of the same target,
+            // the leading edge fast (100 ms) and the trailing edge slow
+            // (300 ms). The gap between them is the stretch that reads as a
+            // liquid while the pill travels between two slots.
+            let inset = theme.px(2.0);
+            let thickness = (pill - inset * 2.0).max(1.0);
+            let lo = self.ind_lead.min(self.ind_trail);
+            let hi = self.ind_lead.max(self.ind_trail);
+            let a_top = base_y + lo * slot_h + margin + inset;
+            let a_len = (hi - lo) * slot_h + thickness;
+            fill_rounded(
+                cr,
+                cx - thickness / 2.0,
+                a_top,
+                thickness,
+                a_len,
+                thickness / 2.0,
+                theme.colors.primary_container,
+            );
+
+            // ---- Hover indicator: the same trailing pill, tinted ----
+            //
+            // end4-pC paints a `StateLayer` hover (8 % of `primary`) inside a
+            // trailing indicator that follows the pointer. Only the screen the
+            // pointer is actually on gets it.
+            let on_pointer_screen = self.pointer_output.is_empty()
+                || self.pointer_output == size.output_name();
+            if on_pointer_screen && self.hover_alpha > 0.002 {
+                let hlo = self.hover_lead.min(self.hover_trail);
+                let hhi = self.hover_lead.max(self.hover_trail);
+                let h_top = base_y + hlo * slot_h + margin + inset;
+                let h_len = (hhi - hlo) * slot_h + thickness;
+                let tint = theme.colors.primary.with_alpha((0.08 * self.hover_alpha) as f32);
+                fill_rounded(
+                    cr,
+                    cx - thickness / 2.0,
+                    h_top,
+                    thickness,
+                    h_len,
+                    thickness / 2.0,
+                    tint,
+                );
             }
         }
 
@@ -849,13 +998,17 @@ impl Module for Bar {
                     self.state.clock_date = current_date();
                     dirty = true;
                 }
-                // Slide the indicator towards its target (ease-out, 60 fps).
-                let diff = self.indicator_target - self.indicator_slot;
-                if diff.abs() > 0.01 {
-                    self.indicator_slot += diff * 0.30;
-                    dirty = true;
-                } else if self.indicator_slot != self.indicator_target {
-                    self.indicator_slot = self.indicator_target;
+                // Advance every animation with a frame-rate independent
+                // exponential follower. `dt` is the real elapsed time, so the
+                // motion looks the same at 60 and 120 Hz.
+                let now = std::time::Instant::now();
+                let dt = self
+                    .last_tick
+                    .map(|t| now.duration_since(t).as_secs_f64())
+                    .unwrap_or(0.016)
+                    .clamp(0.0, 0.1);
+                self.last_tick = Some(now);
+                if self.animate(dt) {
                     dirty = true;
                 }
                 // Hover dwell on the resource zone: open the popup after a
@@ -1052,8 +1205,17 @@ impl Module for Bar {
                 }
                 "hyprland.fullscreen" => {
                     let active = msg.payload["active"].as_bool().unwrap_or(false);
-                    if active != self.state.fullscreen {
+                    let monitors: Vec<String> = msg.payload["monitors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if active != self.state.fullscreen || monitors != self.state.fullscreen_monitors {
                         self.state.fullscreen = active;
+                        self.state.fullscreen_monitors = monitors;
                         // The exclusive zone changes, so the runtime must
                         // re-apply the surface geometry.
                         return Flow::Redraw;
@@ -1108,6 +1270,14 @@ impl Module for Bar {
                             &format!("hl.dsp.focus({{workspace={ws_id}}})"),
                         ])
                         .output();
+                    return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::PointerOutput(name) => {
+                let s = name.as_str().to_string();
+                if s != self.pointer_output {
+                    self.pointer_output = s;
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1172,6 +1342,9 @@ impl Module for Bar {
                     .position(|(hx, hy, hw, hh, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh);
                 if idx != self.hovered {
                     self.hovered = idx;
+                    // The hover overlay fades in over a workspace and out when
+                    // the pointer leaves it, like end4-pC's StateLayer.
+                    self.hover_alpha_target = if idx.is_some() { 1.0 } else { 0.0 };
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -1180,6 +1353,7 @@ impl Module for Bar {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
+                    self.hover_alpha_target = 0.0;
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -1283,4 +1457,128 @@ fn current_date() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let _ = y;
     format!("{d:02}/{m:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The trailing indicator must STRETCH while it travels: the leading edge
+    /// moves faster than the trailing one, so the pill is longer mid-flight
+    /// than at rest. That stretch is what reads as a liquid instead of a
+    /// teleport.
+    #[test]
+    fn indicator_stretches_while_travelling() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.ind_lead = 0.0;
+        bar.ind_trail = 0.0;
+        bar.indicator_target = 3.0;
+
+        // Halfway through the motion the two edges must be apart.
+        let mut max_gap: f64 = 0.0;
+        for _ in 0..20 {
+            bar.animate(0.016);
+            max_gap = max_gap.max((bar.ind_lead - bar.ind_trail).abs());
+        }
+        assert!(
+            max_gap > 0.5,
+            "the pill must stretch while travelling, max gap was {max_gap}"
+        );
+
+        // And it must converge exactly on the target, not oscillate forever.
+        for _ in 0..400 {
+            bar.animate(0.016);
+        }
+        assert!((bar.ind_lead - 3.0).abs() < 0.01, "lead did not settle: {}", bar.ind_lead);
+        assert!((bar.ind_trail - 3.0).abs() < 0.01, "trail did not settle: {}", bar.ind_trail);
+    }
+
+    /// The motion must be frame-rate independent: 60 steps of 16 ms and 120
+    /// steps of 8 ms have to land in the same place.
+    #[test]
+    fn animation_is_frame_rate_independent() {
+        let mut a = Bar::new();
+        a.config.workspaces.shown = 5;
+        a.ind_lead = 0.0;
+        a.ind_trail = 0.0;
+        a.indicator_target = 2.0;
+        for _ in 0..60 {
+            a.animate(0.016);
+        }
+
+        let mut b = Bar::new();
+        b.config.workspaces.shown = 5;
+        b.ind_lead = 0.0;
+        b.ind_trail = 0.0;
+        b.indicator_target = 2.0;
+        for _ in 0..120 {
+            b.animate(0.008);
+        }
+
+        assert!(
+            (a.ind_lead - b.ind_lead).abs() < 0.02,
+            "60 Hz and 120 Hz diverged: {} vs {}",
+            a.ind_lead,
+            b.ind_lead
+        );
+        assert!(
+            (a.ind_trail - b.ind_trail).abs() < 0.02,
+            "60 Hz and 120 Hz diverged: {} vs {}",
+            a.ind_trail,
+            b.ind_trail
+        );
+    }
+
+    /// The hover overlay fades in and out instead of popping.
+    #[test]
+    fn hover_overlay_fades() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.hover_alpha = 0.0;
+        bar.hover_alpha_target = 1.0;
+        bar.animate(0.016);
+        let mid = bar.hover_alpha;
+        assert!(mid > 0.0 && mid < 1.0, "hover must fade in, got {mid}");
+        for _ in 0..200 {
+            bar.animate(0.016);
+        }
+        assert!((bar.hover_alpha - 1.0).abs() < 0.01, "hover did not reach 1: {}", bar.hover_alpha);
+    }
+
+    /// Occupancy drives the merged runs, so it must interpolate too.
+    #[test]
+    fn occupancy_interpolates() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.occ = vec![0.0; 5];
+        bar.state.workspaces = vec![Workspace {
+            id: 1,
+            name: "1".into(),
+            active: true,
+            windows: 1,
+            classes: vec!["kitty".into()],
+            dominant: Some("kitty".into()),
+            dominant_title: None,
+        }];
+        bar.animate(0.016);
+        let mid = bar.occ[0];
+        assert!(mid > 0.0 && mid < 1.0, "occupancy must interpolate, got {mid}");
+        for _ in 0..200 {
+            bar.animate(0.016);
+        }
+        assert!((bar.occ[0] - 1.0).abs() < 0.01, "occupancy did not settle: {}", bar.occ[0]);
+    }
+
+    /// A fullscreen window hides the bar ONLY on its own monitor.
+    #[test]
+    fn fullscreen_is_per_monitor() {
+        let mut bar = Bar::new();
+        bar.state.fullscreen = true;
+        bar.state.fullscreen_monitors = vec!["HDMI-A-1".into()];
+        assert!(bar.hidden_on("HDMI-A-1"), "the game's monitor must hide the bar");
+        assert!(!bar.hidden_on("eDP-1"), "the other monitor must keep its bar");
+        // No output name (single-surface fallback) keeps the old global rule.
+        assert!(bar.hidden_on(""));
+    }
 }

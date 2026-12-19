@@ -16,6 +16,8 @@ pub fn spec() -> maple_core::Spec {
     )
     .keyboard(KeyboardInteractivity::None)
     .exclusive_zone(-1)
+    // The corner hot zones must exist on every screen, not only on one.
+    .multi_output(true)
     .tick(Duration::from_millis(100))
     .topics(&["corners.", "theme."])
 }
@@ -37,6 +39,10 @@ pub struct ScreenCorners {
     hovered: Option<Corner>,
     /// Delay before the action fires.
     delay: Duration,
+    /// Size of the surface the pointer events arrive on. With one surface per
+    /// output this is the size of THAT screen, so the corner test no longer
+    /// needs to guess the primary monitor with `hyprctl`.
+    surface: (f64, f64),
 }
 
 impl ScreenCorners {
@@ -46,6 +52,7 @@ impl ScreenCorners {
             active: None,
             hovered: None,
             delay: Duration::from_millis(300),
+            surface: (1920.0, 1080.0),
         }
     }
 
@@ -91,7 +98,9 @@ impl Module for ScreenCorners {
         ])
     }
 
-    fn init(&mut self, _theme: &Theme, _size: SurfaceSize) {}
+    fn init(&mut self, _theme: &Theme, size: SurfaceSize) {
+        self.surface = (size.width as f64, size.height as f64);
+    }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         // Subtle visual hint while hovering a corner.
@@ -111,9 +120,8 @@ impl Module for ScreenCorners {
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::PointerMove(x, y) => {
-                // The surface is full-screen, so we need its size; approximate
-                // with the primary monitor size from Hyprland.
-                let (w, h) = monitor_size();
+                // The surface is full-screen, so its own size is the screen size.
+                let (w, h) = self.surface;
                 let corner = self.corner_at(x, y, w, h);
                 if corner != self.hovered {
                     self.hovered = corner;
@@ -140,23 +148,12 @@ impl Module for ScreenCorners {
                 }
                 Flow::Idle
             }
-            ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
+            ModuleEvent::Configure(size) => {
+                self.surface = (size.width as f64, size.height as f64);
+                Flow::Redraw
+            }
+            ModuleEvent::ThemeChanged(_) => Flow::Redraw,
             _ => Flow::Idle,
         }
     }
-}
-
-/// Primary monitor size in logical pixels.
-fn monitor_size() -> (f64, f64) {
-    let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() else {
-        return (1920.0, 1080.0);
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return (1920.0, 1080.0);
-    };
-    let m = &v[0];
-    let w = m["width"].as_f64().unwrap_or(1920.0);
-    let h = m["height"].as_f64().unwrap_or(1080.0);
-    let scale = m["scale"].as_f64().unwrap_or(1.0);
-    (w / scale, h / scale)
 }

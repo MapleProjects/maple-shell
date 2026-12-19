@@ -52,6 +52,44 @@ pub struct SurfaceSize {
     pub width: u32,
     pub height: u32,
     pub scale: i32,
+    /// Name of the Wayland output this surface lives on (e.g. `eDP-1`).
+    /// Empty for single-output modules, which the compositor places itself.
+    pub output: OutputName,
+}
+
+impl SurfaceSize {
+    /// Name of the output this surface is bound to, or `""` when the module
+    /// runs on a single compositor-chosen output.
+    pub fn output_name(&self) -> &str {
+        self.output.as_str()
+    }
+}
+
+/// Fixed-size output name so [`SurfaceSize`] stays `Copy`.
+#[derive(Debug, Clone, Copy)]
+pub struct OutputName {
+    buf: [u8; 32],
+    len: u8,
+}
+
+impl Default for OutputName {
+    fn default() -> Self {
+        OutputName { buf: [0; 32], len: 0 }
+    }
+}
+
+impl OutputName {
+    pub fn new(s: &str) -> Self {
+        let mut buf = [0u8; 32];
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(32);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        OutputName { buf, len: n as u8 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
 }
 
 /// Static description of a module's surface. Passed to [`LayerApp::new`].
@@ -69,6 +107,11 @@ pub struct Spec {
     pub bus_topics: Vec<String>,
     /// Layer-shell margins (top, right, bottom, left) in logical pixels.
     pub margin: (i32, i32, i32, i32),
+    /// When true the runtime creates one layer surface per connected output
+    /// (bar, dock, corners, background…) instead of a single surface that the
+    /// compositor pins to whichever screen it prefers. Popups leave this off
+    /// so they open on the focused monitor only.
+    pub multi_output: bool,
 }
 
 impl Spec {
@@ -84,6 +127,7 @@ impl Spec {
             tick: None,
             bus_topics: Vec::new(),
             margin: (0, 0, 0, 0),
+            multi_output: false,
         }
     }
 
@@ -111,6 +155,12 @@ impl Spec {
     }
     pub fn tick(mut self, d: Duration) -> Self {
         self.tick = Some(d);
+        self
+    }
+
+    /// Create one surface per connected output.
+    pub fn multi_output(mut self, on: bool) -> Self {
+        self.multi_output = on;
         self
     }
 }
@@ -142,6 +192,10 @@ pub enum ModuleEvent {
     Tick,
     /// Animation progress 0..1 for the surface fade-in.
     AnimTick(f32),
+    /// Which output the pointer is currently over. Emitted before the pointer
+    /// events of that surface so multi-output modules can scope hover state to
+    /// the screen the mouse is actually on.
+    PointerOutput(OutputName),
 }
 
 /// Which part of the surface accepts pointer input. Anything outside the
@@ -182,6 +236,18 @@ pub trait Module {
         None
     }
 
+    /// Per-output variant of [`Module::surface_size`]. Multi-output modules
+    /// override this when the geometry depends on the screen (for example the
+    /// bar releases its exclusive zone only on the monitor that owns a
+    /// fullscreen window). Defaults to the output-agnostic value.
+    fn surface_size_for(
+        &self,
+        theme: &Theme,
+        _output: &str,
+    ) -> Option<(Option<u32>, Option<u32>, i32)> {
+        self.surface_size(theme)
+    }
+
     /// Paint the module. `cr` is already scaled to logical pixels.
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize);
 
@@ -211,6 +277,15 @@ struct ActiveSurface {
     scale: i32,
     configured: bool,
     full_clear: bool,
+    /// Output this surface is bound to. `None` = the compositor picks one
+    /// (single-output modules).
+    output: Option<wl_output::WlOutput>,
+    /// Output name (`eDP-1`, `HDMI-A-1`…), empty when unbound.
+    output_name: String,
+    /// Last applied input region for THIS surface, to avoid re-setting it
+    /// every frame (which makes the compositor emit Leave/Enter and cancels
+    /// any drag in progress).
+    last_input_region: Option<String>,
 }
 
 /// The runtime that drives a [`Module`] on Wayland.
@@ -237,11 +312,13 @@ pub struct LayerApp {
     spec: Spec,
     module: Box<dyn Module>,
     theme: Theme,
-    surface: Option<ActiveSurface>,
+    /// One entry per layer surface. Multi-output modules get one per connected
+    /// output; single-output modules get exactly one.
+    surfaces: Vec<ActiveSurface>,
     needs_redraw: bool,
     exit: bool,
-    /// Last applied input region, to avoid re-setting it every frame.
-    last_input_region: Option<String>,
+    /// Output the pointer is currently over (empty = unknown).
+    pointer_output: OutputName,
     /// Fade-in progress 0..1 for the surface, driven by the theme's medium
     /// duration. Modules read it via `ModuleEvent::AnimTick`.
     anim_progress: f32,
@@ -374,14 +451,27 @@ impl LayerApp {
             spec,
             module,
             theme,
-            surface: None,
+            surfaces: Vec::new(),
             needs_redraw: false,
             exit: false,
-            last_input_region: None,
+            pointer_output: OutputName::default(),
             anim_progress: 0.0,
             shown_at: None,
         };
-        app.create_surface();
+        // `OutputState` is created AFTER `registry_queue_init`, so the
+        // `wl_output` globals were already consumed by that roundtrip and the
+        // state is empty at this point. Pump the event loop until the outputs
+        // (and their `name`/`done` events) arrive; without this the output list
+        // is empty and the module silently falls back to a single
+        // compositor-placed surface — which is exactly why the bar only ever
+        // appeared on one screen.
+        if app.spec.multi_output {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while app.known_outputs().is_empty() && std::time::Instant::now() < deadline {
+                let _ = event_loop.dispatch(Some(Duration::from_millis(50)), &mut app);
+            }
+        }
+        app.create_initial_surfaces();
 
         while !app.exit {
             event_loop.dispatch(None, &mut app)?;
@@ -402,9 +492,9 @@ impl LayerApp {
 
     /// Resolve the surface geometry: the module's theme-dependent override
     /// wins over the static [`Spec`] values.
-    fn geometry(&self) -> (Option<u32>, Option<u32>, i32) {
+    fn geometry(&self, output: &str) -> (Option<u32>, Option<u32>, i32) {
         self.module
-            .surface_size(&self.theme)
+            .surface_size_for(&self.theme, output)
             .unwrap_or((self.spec.width, self.spec.height, self.spec.exclusive_zone))
     }
 
@@ -416,37 +506,74 @@ impl LayerApp {
     /// bailing out forever: the surface froze after the first theme.changed
     /// (every toggle and every slider release) and stopped repainting.
     fn apply_geometry(&mut self) {
-        let (w, h, zone) = self.geometry();
-        let Some(ref mut surf) = self.surface else { return };
-        surf.layer.set_exclusive_zone(zone);
-        // wlr-layer-shell: 0 means "let the compositor decide" for that axis.
-        surf.layer.set_size(w.unwrap_or(0), h.unwrap_or(0));
-        surf.layer.commit();
-        // Force a full repaint: the buffer must be cleared to avoid stale
-        // pixels from the previous scale.
-        surf.full_clear = true;
-        // Keep the current configure when the size is unchanged: waiting for a
-        // configure that will never arrive froze the surface.
-        let size_changed = match (w, h) {
-            (Some(nw), Some(nh)) => nw != surf.width || nh != surf.height,
-            (Some(nw), None) => nw != surf.width,
-            (None, Some(nh)) => nh != surf.height,
-            (None, None) => false,
-        };
-        if size_changed {
-            surf.configured = false;
+        for surf in self.surfaces.iter_mut() {
+            let (w, h, zone) = self
+                .module
+                .surface_size_for(&self.theme, &surf.output_name)
+                .unwrap_or((self.spec.width, self.spec.height, self.spec.exclusive_zone));
+            surf.layer.set_exclusive_zone(zone);
+            // wlr-layer-shell: 0 means "let the compositor decide" for that axis.
+            surf.layer.set_size(w.unwrap_or(0), h.unwrap_or(0));
+            surf.layer.commit();
+            // Force a full repaint: the buffer must be cleared to avoid stale
+            // pixels from the previous scale.
+            surf.full_clear = true;
+            // Keep the current configure when the size is unchanged: waiting for
+            // a configure that will never arrive froze the surface.
+            let size_changed = match (w, h) {
+                (Some(nw), Some(nh)) => nw != surf.width || nh != surf.height,
+                (Some(nw), None) => nw != surf.width,
+                (None, Some(nh)) => nh != surf.height,
+                (None, None) => false,
+            };
+            if size_changed {
+                surf.configured = false;
+            }
         }
     }
 
-    fn create_surface(&mut self) {
-        let (req_w, req_h, zone) = self.geometry();
+    /// Create the initial set of surfaces: one per connected output for
+    /// multi-output modules, a single compositor-placed surface otherwise.
+    fn create_initial_surfaces(&mut self) {
+        if !self.spec.multi_output {
+            self.create_surface(None, String::new());
+            return;
+        }
+        let outputs = self.known_outputs();
+        if outputs.is_empty() {
+            // No output advertised yet: fall back to a compositor-placed
+            // surface so the module still shows up.
+            self.create_surface(None, String::new());
+            return;
+        }
+        // `ensure_surface_for_output` skips outputs that already got a surface
+        // from the `new_output` events delivered while we pumped the loop.
+        // Creating them unconditionally here drew TWO bars per monitor.
+        for (output, _name) in outputs {
+            self.ensure_surface_for_output(output);
+        }
+    }
+
+    /// Outputs the compositor has told us about so far, with their names.
+    fn known_outputs(&self) -> Vec<(wl_output::WlOutput, String)> {
+        self.output_state
+            .outputs()
+            .filter_map(|o| {
+                let info = self.output_state.info(&o)?;
+                Some((o, info.name.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    fn create_surface(&mut self, output: Option<wl_output::WlOutput>, output_name: String) {
+        let (req_w, req_h, zone) = self.geometry(&output_name);
         let wl_surf = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             wl_surf,
             self.spec.layer,
             Some(self.spec.name),
-            None,
+            output.as_ref(),
         );
         layer.set_anchor(self.spec.anchors);
         layer.set_margin(
@@ -468,7 +595,7 @@ impl LayerApp {
         let pool_h = req_h.unwrap_or(1080) as usize;
         let pool_bytes = (pool_w * pool_h * 4).max(64 * 1024);
         let pool = SlotPool::new(pool_bytes, &self.shm).expect("create wl_shm pool");
-        self.surface = Some(ActiveSurface {
+        self.surfaces.push(ActiveSurface {
             layer,
             pool,
             width: req_w.unwrap_or(1920),
@@ -476,11 +603,23 @@ impl LayerApp {
             scale: 1,
             configured: false,
             full_clear: true,
+            output,
+            output_name,
+            last_input_region: None,
         });
     }
 
+    /// Repaint every surface. The module is asked to draw once per surface so
+    /// it can adapt to each output's size and name.
     fn draw(&mut self) {
-        let Some(ref mut surf) = self.surface else { return };
+        for i in 0..self.surfaces.len() {
+            self.draw_surface(i);
+        }
+        self.needs_redraw = false;
+    }
+
+    fn draw_surface(&mut self, idx: usize) {
+        let Some(surf) = self.surfaces.get_mut(idx) else { return };
         if !surf.configured || surf.width == 0 || surf.height == 0 {
             return;
         }
@@ -502,6 +641,13 @@ impl LayerApp {
         let full_clear = true;
         surf.full_clear = false;
 
+        let size = SurfaceSize {
+            width: surf.width,
+            height: surf.height,
+            scale,
+            output: OutputName::new(&surf.output_name),
+        };
+
         {
             let Ok(cairo_surf) = (unsafe {
                 ImageSurface::create_for_data_unsafe(
@@ -521,7 +667,6 @@ impl LayerApp {
             if full_clear {
                 render::clear(&cr);
             }
-            let size = SurfaceSize { width: surf.width, height: surf.height, scale };
             self.module.draw(&cr, &self.theme, size);
         }
 
@@ -531,15 +676,13 @@ impl LayerApp {
         // Apply the module's input region ONLY when it changes: calling
         // set_input_region every frame makes the compositor emit Leave/Enter,
         // which cancels any drag in progress.
-        let size = SurfaceSize { width: surf.width, height: surf.height, scale };
         let region = self.module.input_region(&self.theme, size);
         let region_key = format!("{region:?}");
-        if self.last_input_region.as_deref() == Some(region_key.as_str()) {
+        if surf.last_input_region.as_deref() == Some(region_key.as_str()) {
             surf.layer.commit();
-            self.needs_redraw = false;
             return;
         }
-        self.last_input_region = Some(region_key);
+        surf.last_input_region = Some(region_key);
         match region {
             InputRegion::Full => {
                 // `None` restores the default (whole surface).
@@ -563,7 +706,36 @@ impl LayerApp {
         }
 
         surf.layer.commit();
-        self.needs_redraw = false;
+    }
+
+    /// Index of the surface a Wayland object belongs to.
+    fn surface_index(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
+        self.surfaces
+            .iter()
+            .position(|s| s.layer.wl_surface() == surface)
+    }
+
+    /// Index of the surface bound to a given output.
+    fn surface_index_for_output(&self, output: &wl_output::WlOutput) -> Option<usize> {
+        self.surfaces
+            .iter()
+            .position(|s| s.output.as_ref() == Some(output))
+    }
+
+    /// Create the surface for `output` if the module is multi-output and that
+    /// output does not have one yet. Called from both `new_output` (hotplug)
+    /// and `update_output` (later changes).
+    fn ensure_surface_for_output(&mut self, output: wl_output::WlOutput) {
+        if !self.spec.multi_output {
+            return;
+        }
+        if self.surface_index_for_output(&output).is_some() {
+            return;
+        }
+        let Some(info) = self.output_state.info(&output) else { return };
+        let name = info.name.unwrap_or_default();
+        self.create_surface(Some(output), name);
+        self.draw();
     }
 }
 
@@ -572,12 +744,12 @@ impl CompositorHandler for LayerApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        if let Some(ref mut s) = self.surface {
-            s.scale = new_factor;
-            s.full_clear = true;
+        if let Some(idx) = self.surface_index(surface) {
+            self.surfaces[idx].scale = new_factor;
+            self.surfaces[idx].full_clear = true;
         }
         self.draw();
     }
@@ -616,26 +788,65 @@ impl OutputHandler for LayerApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    /// A monitor was plugged in. Multi-output modules grow a surface for it so
+    /// the bar/dock appear on the new screen without restarting the shell.
+    ///
+    /// sctk calls `new_output` (not `update_output`) for a freshly created
+    /// output, and only `update_output` for later changes — so the surface has
+    /// to be created here, otherwise hotplug silently does nothing.
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.ensure_surface_for_output(output);
+    }
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.ensure_surface_for_output(output);
+    }
+
+    /// A monitor was unplugged: drop its surface so the module stops painting
+    /// into a dead output.
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if let Some(idx) = self.surface_index_for_output(&output) {
+            self.surfaces.remove(idx);
+        }
+    }
 }
 
 impl LayerShellHandler for LayerApp {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        // Only the last surface closing ends the module: with one surface per
+        // output, unplugging a monitor must not kill the whole shell.
+        let idx = self
+            .surfaces
+            .iter()
+            .position(|s| &s.layer == layer);
+        if let Some(idx) = idx {
+            self.surfaces.remove(idx);
+        }
+        if self.surfaces.is_empty() {
+            self.exit = true;
+        }
     }
 
     fn configure(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        let (req_w, req_h, _zone) = self.geometry();
-        if let Some(ref mut s) = self.surface {
+        let Some(idx) = self.surfaces.iter().position(|s| &s.layer == layer) else {
+            return;
+        };
+        let (req_w, req_h, _zone) = self.geometry(&self.surfaces[idx].output_name);
+        {
+            let s = &mut self.surfaces[idx];
             let w = if configure.new_size.0 > 0 {
                 configure.new_size.0
             } else {
@@ -657,11 +868,12 @@ impl LayerShellHandler for LayerApp {
                 }
             }
         }
-        let size = self
-            .surface
-            .as_ref()
-            .map(|s| SurfaceSize { width: s.width, height: s.height, scale: s.scale })
-            .unwrap_or_default();
+        let size = SurfaceSize {
+            width: self.surfaces[idx].width,
+            height: self.surfaces[idx].height,
+            scale: self.surfaces[idx].scale,
+            output: OutputName::new(&self.surfaces[idx].output_name),
+        };
         self.module.init(&self.theme, size);
         if self.shown_at.is_none() {
             self.shown_at = Some(std::time::Instant::now());
@@ -798,6 +1010,17 @@ impl PointerHandler for LayerApp {
         events: &[PointerEvent],
     ) {
         for event in events {
+            // Tell the module which output this pointer event belongs to, so a
+            // multi-output module can scope hover state to the screen the mouse
+            // is actually on.
+            if let Some(idx) = self.surface_index(&event.surface) {
+                let name = OutputName::new(&self.surfaces[idx].output_name);
+                if name.as_str() != self.pointer_output.as_str() {
+                    self.pointer_output = name;
+                    let flow = self.module.event(ModuleEvent::PointerOutput(name), &self.theme);
+                    self.apply_flow(flow);
+                }
+            }
             match event.kind {
                 PointerEventKind::Enter { serial, .. } => {
                     self.pointer_pos = event.position;

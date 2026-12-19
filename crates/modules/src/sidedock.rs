@@ -39,6 +39,8 @@ pub fn spec() -> maple_core::Spec {
     .keyboard(KeyboardInteractivity::None)
     // No exclusive zone: the dock must NOT push windows away.
     .exclusive_zone(-1)
+    // One dock per screen: the right edge of every monitor gets its own strip.
+    .multi_output(true)
     .tick(std::time::Duration::from_secs(2))
     .topics(&["network.", "bluetooth.", "notifications.", "audio.", "theme.", "sidedock.", "hyprland.fullscreen"])
 }
@@ -110,6 +112,9 @@ struct State {
     muted: bool,
     /// A fullscreen game owns the screen: the dock hides itself.
     fullscreen: bool,
+    /// Outputs that currently show a fullscreen window. The dock hides only on
+    /// those screens, so a game on the TV leaves the laptop panel usable.
+    fullscreen_monitors: Vec<String>,
 }
 
 pub struct SideDock {
@@ -165,6 +170,14 @@ impl SideDock {
     fn strip_height(&self, theme: &Theme) -> f64 {
         let n = self.items.len().max(1) as f64;
         theme.px(PAD * 2.0 + n * BUTTON + (n - 1.0) * GAP)
+    }
+
+    /// True when the dock must stay invisible on this output.
+    fn hidden_on(&self, output: &str) -> bool {
+        if output.is_empty() {
+            return self.state.fullscreen;
+        }
+        self.state.fullscreen_monitors.iter().any(|m| m == output)
     }
 
     /// Icon and tint for one item, from the live state.
@@ -285,10 +298,13 @@ impl Module for SideDock {
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         let theme = &theme.for_component("sidedock");
-        self.hits.clear();
-        if self.state.fullscreen {
+        // Do NOT clear the hit rects before the hidden check: `draw()` runs once
+        // per output and the rects are shared, so clearing them from the hidden
+        // screen wiped the ones the visible screen had just recorded.
+        if self.hidden_on(size.output_name()) {
             return;
         }
+        self.hits.clear();
         let w = size.width as f64;
         let h = size.height as f64;
 
@@ -382,8 +398,8 @@ impl Module for SideDock {
         }
     }
 
-    fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
-        if self.state.fullscreen {
+    fn input_region(&self, _theme: &Theme, size: SurfaceSize) -> InputRegion {
+        if self.hidden_on(size.output_name()) {
             InputRegion::Empty
         } else {
             InputRegion::Full
@@ -454,7 +470,17 @@ impl Module for SideDock {
                     Flow::Redraw
                 }
                 "hyprland.fullscreen" => {
-                    self.state.fullscreen = msg.payload["active"].as_bool().unwrap_or(false);
+                    let active = msg.payload["active"].as_bool().unwrap_or(false);
+                    let monitors: Vec<String> = msg.payload["monitors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.state.fullscreen = active;
+                    self.state.fullscreen_monitors = monitors;
                     Flow::Redraw
                 }
                 "audio.state" => {
