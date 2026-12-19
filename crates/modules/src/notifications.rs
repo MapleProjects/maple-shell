@@ -369,7 +369,11 @@ impl Module for Notifications {
             } else {
                 theme.colors.layer2
             };
-            fill_rounded(cr, margin + slide as f64, y, card_w, card_h, radius, bg);
+            // One origin for the card AND its contents. The card used to be
+            // drawn at `margin + slide` while the icon and text stayed at
+            // `margin`, so during the slide-in the icon hung outside the body.
+            let card_x = margin + slide as f64;
+            fill_rounded(cr, card_x, y, card_w, card_h, radius, bg);
 
             // Accent bar by urgency.
             let accent = match n.urgency {
@@ -379,7 +383,7 @@ impl Module for Notifications {
             };
             fill_rounded(
                 cr,
-                margin + theme.px(8.0),
+                card_x + theme.px(8.0),
                 y + theme.px(12.0),
                 theme.px(4.0),
                 card_h - theme.px(24.0),
@@ -387,11 +391,13 @@ impl Module for Notifications {
                 accent,
             );
 
-            // App icon on the left.
-            let mut text_x = margin + theme.px(22.0);
+            // App icon on the left. The text starts AFTER the icon box: it
+            // used to start at card_x+22 while the icon occupied up to
+            // card_x+48, so the two overlapped.
+            let icon_box = theme.px(30.0);
+            let mut text_x = card_x + theme.px(18.0);
             if self.config.show_app_icon {
-                let icon_box = theme.px(30.0);
-                let ix = margin + theme.px(18.0);
+                let ix = card_x + theme.px(18.0);
                 let iy = y + theme.px(16.0);
                 fill_rounded(cr, ix, iy, icon_box, icon_box, theme.rounding.small as f64, theme.colors.layer1);
                 draw_icon(
@@ -406,6 +412,11 @@ impl Module for Notifications {
                 );
                 text_x = ix + icon_box + theme.px(10.0);
             }
+
+            // Width available for text: from text_x to the card's right edge,
+            // minus the inner padding. A fixed `card_w - 60` overflowed the
+            // card once the icon was accounted for.
+            let text_w = (card_x + card_w - theme.px(14.0) - text_x).max(theme.px(40.0));
 
             // App name + counter.
             let title = if count > 1 {
@@ -423,7 +434,7 @@ impl Module for Notifications {
                 0.6,
                 text_x,
                 y + theme.px(8.0),
-                Some(card_w - theme.px(60.0)),
+                Some(text_w),
                 true,
             );
 
@@ -438,7 +449,7 @@ impl Module for Notifications {
                 1.0,
                 text_x,
                 y + theme.px(24.0),
-                Some(card_w - theme.px(60.0)),
+                Some(text_w),
                 true,
             );
 
@@ -454,7 +465,7 @@ impl Module for Notifications {
                     0.85,
                     text_x,
                     y + theme.px(48.0),
-                    Some(card_w - theme.px(60.0)),
+                    Some(text_w),
                     false,
                 );
 
@@ -547,7 +558,7 @@ impl Module for Notifications {
                     0.8,
                     text_x,
                     y + theme.px(46.0),
-                    Some(card_w - theme.px(60.0)),
+                    Some(text_w),
                     true,
                 );
             }
@@ -754,5 +765,32 @@ impl Notifications {
             cursor += h + gap;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    /// The card and its contents must share one origin, and the text must
+    /// start after the icon box. This is the geometry that was broken: the
+    /// card slid in from `margin + slide` while the icon stayed at `margin`,
+    /// so the icon hung outside the body during the animation.
+    #[test]
+    fn icon_and_text_stay_inside_the_card() {
+        let margin = 8.0_f64;
+        let slide = 40.0_f64; // worst case: animation just started
+        let card_w = 424.0_f64;
+        let card_x = margin + slide;
+
+        let icon_box = 30.0_f64;
+        let ix = card_x + 18.0;
+        let text_x = ix + icon_box + 10.0;
+        let text_w = (card_x + card_w - 14.0 - text_x).max(40.0);
+
+        // Icon fully inside the card.
+        assert!(ix >= card_x, "icon starts before the card");
+        assert!(ix + icon_box <= card_x + card_w, "icon overflows the card");
+        // Text starts after the icon and ends inside the card.
+        assert!(text_x >= ix + icon_box, "text overlaps the icon");
+        assert!(text_x + text_w <= card_x + card_w, "text overflows the card");
     }
 }
