@@ -78,6 +78,15 @@ fn publish_clients(client: &mut Option<Client>) {
             "workspace": ws,
             "title": title,
             "fullscreen": fs,
+            // Area is what end4-pC uses to pick the workspace's dominant
+            // window (`biggestWindowForWorkspace`): the icon shown on a
+            // workspace is the app with the largest window, not the last one.
+            "width": c["size"][0].as_i64().unwrap_or(0),
+            "height": c["size"][1].as_i64().unwrap_or(0),
+            // Lower focusHistoryID = more recently focused (0 is current).
+            "focus": c["focusHistoryID"].as_i64().unwrap_or(i64::MAX),
+            "mapped": c["mapped"].as_bool().unwrap_or(true),
+            "hidden": c["hidden"].as_bool().unwrap_or(false),
         }));
     }
     publish(client, "hyprland.clients", serde_json::json!(windows));

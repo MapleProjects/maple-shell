@@ -37,6 +37,7 @@ fn main() -> Result<()> {
         "wifi" => run_module("wifi"),
         "session" => run_module("session"),
         "sidebar" => run_module("sidebar"),
+        "sidedock" => run_module("sidedock"),
         "media" => run_module("media"),
         "polkit" => run_module("polkit"),
         "resources" => run_module("resources"),
@@ -126,6 +127,11 @@ fn run_module(name: &str) -> Result<()> {
         "sidebar" => LayerApp::run(
             maple_modules::sidebar::spec(),
             Box::new(maple_modules::sidebar::Sidebar::new()),
+            theme,
+        ),
+        "sidedock" => LayerApp::run(
+            maple_modules::sidedock::spec(),
+            Box::new(maple_modules::sidedock::SideDock::new()),
             theme,
         ),
         "media" => LayerApp::run(
@@ -284,6 +290,8 @@ fn run_supervisor() -> Result<()> {
         ("media", true),
         ("corners", true),
         ("background", true),
+        // Floating status dock on the right edge.
+        ("sidedock", cfg.modules.sidedock.enabled),
     ];
     for (name, enabled) in modules {
         if !enabled {

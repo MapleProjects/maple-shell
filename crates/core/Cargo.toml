@@ -9,6 +9,7 @@ description = "Wayland layer-shell + wl_shm + cairo/pango runtime for maple-shel
 maple-theme = { path = "../theme" }
 maple-ipc = { path = "../ipc" }
 maple-config = { path = "../config" }
+serde_json = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 smithay-client-toolkit = { workspace = true }

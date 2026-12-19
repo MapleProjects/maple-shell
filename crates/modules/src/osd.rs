@@ -32,7 +32,9 @@ pub fn spec() -> maple_core::Spec {
     let mut s = maple_core::Spec::new("maple-osd", Layer::Overlay, Anchor::BOTTOM)
         .size(w, h)
         .keyboard(KeyboardInteractivity::None)
-        .exclusive_zone(-1);
+        .exclusive_zone(-1)
+        // Without this the OSD never repaints when the theme changes.
+        .topics(&["theme.", "osd."]);
     if let Some(d) = None {
         s = s.tick(d);
     }

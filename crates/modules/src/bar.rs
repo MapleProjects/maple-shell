@@ -72,6 +72,10 @@ struct Workspace {
     windows: u8,
     /// Window classes on this workspace, in stacking order.
     classes: Vec<String>,
+    /// The workspace's dominant window: the app with the largest window area,
+    /// exactly like end4-pC's `biggestWindowForWorkspace`. This is the icon the
+    /// bar shows for an occupied workspace.
+    dominant: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +119,12 @@ pub struct Bar {
     indicator_slot: f64,
     /// Target slot the indicator is animating towards.
     indicator_target: f64,
+    /// When the pointer entered the resource zone. `Some` while hovering; the
+    /// popup opens after a short dwell, like end4-pC's hover popups.
+    resources_hover_since: Option<std::time::Instant>,
+    /// True while the resources popup was opened by hovering (so leaving the
+    /// zone closes it again). A click-opened popup stays until clicked again.
+    resources_opened_by_hover: bool,
 }
 
 /// Base index for status-icon hover tracking.
@@ -167,7 +177,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0 }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, resources_hover_since: None, resources_opened_by_hover: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -282,6 +292,7 @@ impl Module for Bar {
                         active: false,
                         windows: 0,
                         classes: Vec::new(),
+                        dominant: None,
                     })
             })
             .collect();
@@ -338,36 +349,16 @@ impl Module for Bar {
             };
 
             if !ws.classes.is_empty() {
-                // Show up to two app icons side by side (end4-pC shows one;
-                // two reads better when a workspace holds a couple of apps).
-                let max_icons = self.config.workspaces.max_window_icons.clamp(1, 2) as usize;
-                let icons: Vec<&str> = ws
-                    .classes
-                    .iter()
-                    .rev()
-                    .take(max_icons)
-                    .map(|c| class_icon(c))
-                    .collect();
-                if icons.len() == 1 {
-                    draw_icon(cr, theme, icons[0], theme.px(15.0), fg, 1.0, cx, cy);
-                } else {
-                    let size = theme.px(11.0);
-                    let gap = theme.px(2.0);
-                    let total = size * 2.0 + gap;
-                    let start = cx - total / 2.0 + size / 2.0;
-                    for (i, icon) in icons.iter().enumerate() {
-                        draw_icon(
-                            cr,
-                            theme,
-                            icon,
-                            size,
-                            fg,
-                            1.0,
-                            start + i as f64 * (size + gap),
-                            cy,
-                        );
-                    }
-                }
+                // end4-pC shows ONE icon per occupied workspace: the app with
+                // the largest window (`biggestWindowForWorkspace`), not the last
+                // one stacked. `dominant` carries that class.
+                let class = ws
+                    .dominant
+                    .as_deref()
+                    .or_else(|| ws.classes.last().map(|s| s.as_str()))
+                    .unwrap_or("");
+                let icon = class_icon(class);
+                draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
             } else {
                 let label = ws.id.to_string();
                 let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
@@ -388,19 +379,28 @@ impl Module for Bar {
             y += ws_button;
         }
 
-        // Sliding active-workspace indicator: one pill that animates from the
-        // previous slot to the new one (Android-style smooth transition).
+        // Sliding active-workspace indicator. end4-pC's `TrailingIndicator`
+        // does not move a fixed pill: it STRETCHES a capsule from the previous
+        // slot to the new one while the animation runs, so the indicator reads
+        // as a single shape travelling between workspaces. `indicator_slot`
+        // animates towards `indicator_target`; the capsule spans both.
         if !ws_list.is_empty() {
             let slot_h = ws_button;
             let pill = theme.px(22.0);
-            let iy = theme.px(16.0) + self.indicator_slot * slot_h + slot_h / 2.0;
+            let margin = (slot_h - pill) / 2.0;
+            let from = self.indicator_slot;
+            let to = self.indicator_target;
+            let lo = from.min(to);
+            let hi = from.max(to);
+            let top = theme.px(16.0) + lo * slot_h + margin;
+            let len = (hi - lo) * slot_h + pill;
             fill_rounded(
                 cr,
                 cx - pill / 2.0,
-                iy - pill / 2.0,
+                top,
                 pill,
-                pill,
-                theme.rounding.full as f64,
+                len,
+                pill / 2.0,
                 theme.colors.primary,
             );
         }
@@ -444,7 +444,12 @@ impl Module for Bar {
         // ============================================================
         // ZONA 2 — RECURSOS (CPU / RAM)
         // ============================================================
+        // The whole zone is one hover target: hovering it opens the detailed
+        // resources popup, exactly like end4-pC's `ResourcesPopup`. The rect
+        // used to be declared and read but NEVER assigned, so the popup could
+        // not be opened by hover (or by click) at all.
         let ring = theme.px(22.0);
+        let resources_top = y;
         if self.config.resources.always_show_cpu {
             let ring_cy = y + ring / 2.0;
             let cpu_warn = self.state.cpu_percent * 100.0 >= self.config.resources.cpu_warning_threshold as f64;
@@ -491,6 +496,21 @@ impl Module for Bar {
                 mem_color,
             );
             draw_icon(cr, theme, "memory", theme.px(14.0), theme.colors.on_secondary_container, 1.0, cx, mem_cy);
+            y += ring + theme.px(8.0);
+        }
+
+        // Record the resource zone as a hover/click target. When neither ring
+        // is shown there is nothing to hover, so the rect stays empty.
+        if self.config.resources.always_show_cpu || self.config.resources.always_show_ram {
+            let zone_h = (y - resources_top).max(ring);
+            self.resources_hit = Some((
+                cx - ring / 2.0 - theme.px(4.0),
+                resources_top - theme.px(2.0),
+                ring + theme.px(8.0),
+                zone_h + theme.px(4.0),
+            ));
+        } else {
+            self.resources_hit = None;
         }
 
         // ============================================================
@@ -549,7 +569,9 @@ impl Module for Bar {
         }
 
         // Launcher button: opens maple-launcher through its Unix socket.
-        let launcher_cy = cy + theme.px(26.0);
+        // Anchored to the BOTTOM of the bar (the user asked for the bottom-left
+        // corner), not floating under the clock in the middle.
+        let launcher_cy = h - theme.px(24.0);
         let launcher_hovered = self.hovered == Some(LAUNCHER_HIT);
         if launcher_hovered {
             let r = theme.px(15.0);
@@ -588,12 +610,9 @@ impl Module for Bar {
         if self.status_enabled("microphone") && self.state.mic_muted {
             status_icons.push(("mic_off", String::new(), icon_color));
         }
-        if self.status_enabled("network") {
-            status_icons.push((self.state.wifi_icon.as_str(), String::new(), icon_color));
-        }
-        if self.status_enabled("bluetooth") && self.state.bluetooth_available {
-            status_icons.push((self.state.bluetooth_icon.as_str(), String::new(), icon_color));
-        }
+        // Wi-Fi and Bluetooth moved to the right-side dock (`sidedock`), which
+        // is where the user opens the sidebar from. Keeping them here too
+        // duplicated every status icon on both edges of the screen.
         if self.status_enabled("battery") {
             if let Some(bat) = self.state.battery_percent {
                 let color = if self.state.battery_charging {
@@ -607,9 +626,11 @@ impl Module for Bar {
             }
         }
 
-        // Power button at the very bottom.
+        // Power button sits ABOVE the launcher: the launcher owns the very
+        // bottom-left corner, so the power button starts one slot higher.
         let mut by = h - theme.px(16.0);
         by -= theme.px(22.0);
+        by -= theme.px(34.0);
         draw_icon(cr, theme, "power_settings_new", theme.px(18.0), theme.colors.on_layer0, 1.0, cx, by + 11.0);
         by -= theme.px(8.0);
 
@@ -691,6 +712,16 @@ impl Module for Bar {
                     self.indicator_slot = self.indicator_target;
                     dirty = true;
                 }
+                // Hover dwell on the resource zone: open the popup after a
+                // short delay so merely passing over the bar does not flash it.
+                if let Some(since) = self.resources_hover_since {
+                    if !self.resources_opened_by_hover
+                        && since.elapsed() >= std::time::Duration::from_millis(250)
+                    {
+                        self.resources_opened_by_hover = true;
+                        toggle_module("resources");
+                    }
+                }
                 if dirty {
                     Flow::Redraw
                 } else {
@@ -707,19 +738,16 @@ impl Module for Bar {
                                 // Preserve the window classes already known
                                 // for this workspace (they arrive on a
                                 // separate `hyprland.clients` topic).
-                                let classes = self
-                                    .state
-                                    .workspaces
-                                    .iter()
-                                    .find(|w| w.id == id)
-                                    .map(|w| w.classes.clone())
-                                    .unwrap_or_default();
+                                let prev = self.state.workspaces.iter().find(|w| w.id == id);
+                                let classes = prev.map(|w| w.classes.clone()).unwrap_or_default();
+                                let dominant = prev.and_then(|w| w.dominant.clone());
                                 Workspace {
                                     id,
                                     name: v["name"].as_str().unwrap_or("").to_string(),
                                     active: id == self.state.active_workspace,
                                     windows: classes.len() as u8,
                                     classes,
+                                    dominant,
                                 }
                             })
                             .collect();
@@ -794,17 +822,59 @@ impl Module for Bar {
                     // Rebuild the per-workspace window class lists so each
                     // workspace can render its app icon.
                     if let Some(arr) = msg.payload.as_array() {
-                        let mut by_ws: std::collections::HashMap<i64, Vec<String>> =
+                        // Per workspace: every class, plus the class of the
+                        // window with the largest area (end4-pC's
+                        // `biggestWindowForWorkspace`). Ties break on the most
+                        // recently focused window, then on stacking order.
+                        struct WsInfo {
+                            classes: Vec<String>,
+                            dominant: Option<String>,
+                            best_area: i64,
+                            best_focus: i64,
+                        }
+                        let mut by_ws: std::collections::HashMap<i64, WsInfo> =
                             std::collections::HashMap::new();
                         for c in arr {
                             let ws = c["workspace"].as_i64().unwrap_or(0);
                             let class = c["class"].as_str().unwrap_or("").to_string();
-                            if !class.is_empty() {
-                                by_ws.entry(ws).or_default().push(class);
+                            if class.is_empty() {
+                                continue;
+                            }
+                            // Skip windows the compositor is not showing.
+                            if !c["mapped"].as_bool().unwrap_or(true)
+                                || c["hidden"].as_bool().unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let area = c["width"].as_i64().unwrap_or(0)
+                                * c["height"].as_i64().unwrap_or(0);
+                            let focus = c["focus"].as_i64().unwrap_or(i64::MAX);
+                            let entry = by_ws.entry(ws).or_insert_with(|| WsInfo {
+                                classes: Vec::new(),
+                                dominant: None,
+                                best_area: -1,
+                                best_focus: i64::MAX,
+                            });
+                            entry.classes.push(class.clone());
+                            let bigger = area > entry.best_area;
+                            let same_but_focused = area == entry.best_area && focus < entry.best_focus;
+                            if bigger || same_but_focused {
+                                entry.best_area = area;
+                                entry.best_focus = focus;
+                                entry.dominant = Some(class);
                             }
                         }
                         for ws in self.state.workspaces.iter_mut() {
-                            ws.classes = by_ws.get(&ws.id).cloned().unwrap_or_default();
+                            match by_ws.get(&ws.id) {
+                                Some(info) => {
+                                    ws.classes = info.classes.clone();
+                                    ws.dominant = info.dominant.clone();
+                                }
+                                None => {
+                                    ws.classes.clear();
+                                    ws.dominant = None;
+                                }
+                            }
                             ws.windows = ws.classes.len() as u8;
                         }
                     }
@@ -826,6 +896,9 @@ impl Module for Bar {
                 // Resource ring: open the detailed panel next to the bar.
                 if let Some((hx, hy, hw, hh)) = self.resources_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        // A click pins the popup: it must not close when the
+                        // pointer leaves the zone.
+                        self.resources_opened_by_hover = false;
                         toggle_module("resources");
                         return Flow::Redraw;
                     }
@@ -869,11 +942,25 @@ impl Module for Bar {
                 }
                 if let Some((hx, hy, hw, hh)) = self.resources_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        // Start the dwell timer on entry; the tick opens the
+                        // popup once it elapses.
+                        if self.resources_hover_since.is_none() {
+                            self.resources_hover_since = Some(std::time::Instant::now());
+                        }
                         if self.hovered != Some(RESOURCES_HIT) {
                             self.hovered = Some(RESOURCES_HIT);
                             return Flow::Redraw;
                         }
                         return Flow::Idle;
+                    }
+                    // Left the zone: cancel the dwell and close a popup that
+                    // hovering opened (a clicked one stays).
+                    if self.resources_hover_since.take().is_some() {
+                        if self.resources_opened_by_hover {
+                            self.resources_opened_by_hover = false;
+                            toggle_module("resources");
+                        }
+                        return Flow::Redraw;
                     }
                 }
                 for (i, (hx, hy, hw, hh)) in self.status_hits.iter().enumerate() {

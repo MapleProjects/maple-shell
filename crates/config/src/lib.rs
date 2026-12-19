@@ -38,6 +38,8 @@ pub struct ModulesConfig {
     pub wallpaper: WallpaperConfig,
     pub settings: SettingsConfig,
     pub launcher: LauncherConfig,
+    /// Right-side floating status dock.
+    pub sidedock: SideDockConfig,
 }
 
 impl Default for ModulesConfig {
@@ -52,6 +54,7 @@ impl Default for ModulesConfig {
             wallpaper: WallpaperConfig::default(),
             settings: SettingsConfig::default(),
             launcher: LauncherConfig::default(),
+            sidedock: SideDockConfig::default(),
         }
     }
 }
@@ -221,6 +224,37 @@ pub struct DockConfig {
 impl Default for DockConfig {
     fn default() -> Self {
         DockConfig { enabled: true, auto_hide: false, icon_size: 48.0, pinned: Vec::new() }
+    }
+}
+
+/// Right-side floating dock: status icons that open the sidebar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SideDockConfig {
+    pub enabled: bool,
+    /// Icon ids in display order. Empty = the built-in default set.
+    /// Valid: wifi, ethernet, bluetooth, notifications, settings, power.
+    pub items: Vec<String>,
+    /// Background opacity 0..=1 (1 = fully opaque).
+    pub opacity: f32,
+    /// Background colour override (`#RRGGBB`). None = theme layer1.
+    pub background: Option<String>,
+}
+
+impl Default for SideDockConfig {
+    fn default() -> Self {
+        SideDockConfig {
+            enabled: true,
+            items: vec![
+                "wifi".into(),
+                "ethernet".into(),
+                "bluetooth".into(),
+                "notifications".into(),
+                "settings".into(),
+            ],
+            opacity: 0.92,
+            background: None,
+        }
     }
 }
 

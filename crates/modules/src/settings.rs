@@ -330,6 +330,8 @@ pub struct Settings {
     /// Track geometry captured when the drag started. `tracks` is rebuilt on
     /// every frame, so relying on it mid-drag made the slider freeze.
     drag_track: Option<(f64, f64)>,
+    /// Last time a preview `theme.changed` was published, to throttle it.
+    last_preview_at: Option<std::time::Instant>,
 }
 
 impl Settings {
@@ -358,6 +360,7 @@ impl Settings {
             status: String::new(),
             tracks: std::collections::HashMap::new(),
             drag_track: None,
+            last_preview_at: None,
         }
     }
 
@@ -370,8 +373,45 @@ impl Settings {
 
     /// Persist and broadcast so every module repaints immediately.
     /// Rebuild the local theme only. Cheap enough for every drag frame.
+    ///
+    /// This used to be the ONLY thing a drag did, which is why nothing changed
+    /// in real time: the bar, sidebar and dock keep their own copy of the theme
+    /// and only refresh on `theme.changed`. A drag now also broadcasts a
+    /// throttled preview so the rest of the shell follows the pointer.
     fn apply_preview(&mut self) {
         self.theme = self.config.theme();
+        self.broadcast_preview();
+    }
+
+    /// Publish `theme.changed` while dragging, at most every ~60 ms.
+    ///
+    /// Every module rebuilds its whole theme on that message, so firing it on
+    /// every pointer move (up to 1000 Hz) would saturate the bus and make the
+    /// drag feel worse, not better. 60 ms is under the ~100 ms threshold where
+    /// a change stops reading as "live" and still leaves the bus idle most of
+    /// the time.
+    fn broadcast_preview(&mut self) {
+        const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_preview_at {
+            if now.duration_since(last) < PREVIEW_INTERVAL {
+                return;
+            }
+        }
+        self.last_preview_at = Some(now);
+        // Ship the whole personalization section: modules rebuild their theme
+        // from it instead of reading the (still stale) config file.
+        let personalization = serde_json::to_value(&self.config.personalization).ok();
+        if let Ok(mut client) = maple_ipc::Client::connect_default() {
+            let _ = client.publish(&maple_ipc::Message::new(
+                "theme.changed",
+                serde_json::json!({
+                    "source": "settings",
+                    "preview": true,
+                    "personalization": personalization,
+                }),
+            ));
+        }
     }
 
     fn apply_live(&mut self) {
@@ -1154,8 +1194,26 @@ impl Module for Settings {
                             self.apply_live();
                         }
                         Action::PickerSv | Action::PickerHue => {
-                            self.dragging = Some(action);
-                            // Apply at the press point immediately.
+                            // Apply at the press point immediately, then keep
+                            // tracking the drag: a plain click must move the
+                            // marker too, not just a drag.
+                            self.dragging = Some(action.clone());
+                            match action {
+                                Action::PickerSv => {
+                                    if let Some((sx, sy, sw, sh)) = self.picker_sv {
+                                        self.picker_s = ((x - sx) / sw).clamp(0.0, 1.0) as f32;
+                                        self.picker_v = (1.0 - (y - sy) / sh).clamp(0.0, 1.0) as f32;
+                                        self.commit_picker_color();
+                                    }
+                                }
+                                Action::PickerHue => {
+                                    if let Some((_hx, hy, _hw, hh)) = self.picker_hue {
+                                        self.picker_h = (((y - hy) / hh).clamp(0.0, 1.0) * 360.0) as f32;
+                                        self.commit_picker_color();
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         Action::ToggleBarBackground => {
                             self.config.modules.bar.show_background = !self.config.modules.bar.show_background;
@@ -2389,6 +2447,16 @@ impl Settings {
         let sq_h = sq * 0.62;
         self.draw_sv_square(cr, theme, x, cy, sq, sq_h);
         self.picker_sv = Some((x, cy, sq, sq_h));
+        // Register the square as a hit target. Without this the picker stored
+        // its geometry but never exposed it to `hit()`, so a press on the
+        // square matched nothing and the colour could not be dragged at all.
+        self.hits.push(Hit {
+            x,
+            y: cy,
+            w: sq,
+            h: sq_h,
+            action: Action::PickerSv,
+        });
 
         // Marker on the SV square.
         let mx = x + self.picker_s as f64 * sq;
@@ -2414,6 +2482,14 @@ impl Settings {
             fill_rounded(cr, hx2, cy + t * sq_h, hw2, sq_h / steps as f64 + 1.5, 0.0, rr);
         }
         self.picker_hue = Some((hx2, cy, hw2, sq_h));
+        // Same for the hue strip: it needs a hit rect to be draggable.
+        self.hits.push(Hit {
+            x: hx2 - self.s(3.0),
+            y: cy,
+            w: hw2 + self.s(6.0),
+            h: sq_h,
+            action: Action::PickerHue,
+        });
         let hy = cy + (self.picker_h as f64 / 360.0) * sq_h;
         fill_rounded(cr, hx2 - self.s(3.0), hy - self.s(2.0), hw2 + self.s(6.0), self.s(4.0), self.s(2.0), theme.colors.on_surface);
         cy += sq_h + self.s(12.0);

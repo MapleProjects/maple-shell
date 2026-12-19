@@ -262,8 +262,27 @@ impl LayerApp {
                 if let channel::Event::Msg(msg) = ev {
                     // Live theme reload: rebuild tokens and notify the module.
                     if msg.topic == "theme.changed" {
-                        if let Ok(cfg) = maple_config::Config::load() {
-                            app.theme = cfg.theme();
+                        // A preview carries the personalization inline so every
+                        // module can repaint with the value under the pointer.
+                        // Reloading from disk here was the reason nothing
+                        // changed in real time: during a drag the file still
+                        // holds the previous value, so each module rebuilt the
+                        // OLD theme and the shell looked frozen until release.
+                        let preview = msg.payload.get("personalization").cloned();
+                        match preview {
+                            Some(p) => {
+                                if let Ok(personalization) =
+                                    serde_json::from_value::<maple_theme::Personalization>(p)
+                                {
+                                    app.theme =
+                                        maple_theme::Theme::from_personalization(&personalization);
+                                }
+                            }
+                            None => {
+                                if let Ok(cfg) = maple_config::Config::load() {
+                                    app.theme = cfg.theme();
+                                }
+                            }
                         }
                         // Re-apply the surface geometry: the UI scale may have
                         // changed, so the layer surface has to be resized and

@@ -20,6 +20,7 @@ pub mod pam;
 pub mod session;
 pub mod settings;
 pub mod sidebar;
+pub mod sidedock;
 pub mod wallpaper;
 pub mod wifi;
 

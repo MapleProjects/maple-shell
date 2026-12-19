@@ -20,7 +20,6 @@ pub use tokens_extra::{
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
 
 /// The `personalization` section of `config.json`. Every field is optional so
 /// a partial config still produces a complete theme.
@@ -242,18 +241,47 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Resolve a complete theme from the personalization section.
-    pub fn from_personalization(p: &Personalization) -> Self {
-        let mut palette = p
+    /// The palette before manual overrides, cached per file path + mtime.
+    ///
+    /// Reading and parsing `material_colors.scss` on every call was why
+    /// dragging a slider felt sluggish: `apply_preview` rebuilds the theme on
+    /// every pointer move, and each rebuild hit the disk. The file only changes
+    /// when matugen regenerates it, so caching by path + mtime is safe.
+    fn base_palette(p: &Personalization) -> M3Palette {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<Option<(String, std::time::SystemTime, M3Palette)>>> =
+            OnceLock::new();
+
+        let path = p
             .palette_file
             .as_deref()
-            .and_then(|f| M3Palette::from_scss_file(Path::new(f)).ok())
-            .or_else(|| {
-                default_palette_paths()
-                    .iter()
-                    .find_map(|path| M3Palette::from_scss_file(path).ok())
-            })
-            .unwrap_or_default();
+            .map(std::path::PathBuf::from)
+            .or_else(|| default_palette_paths().into_iter().find(|path| path.exists()));
+
+        let Some(path) = path else { return M3Palette::default() };
+        let key = path.to_string_lossy().to_string();
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_key, cached_mtime, palette)) = guard.as_ref() {
+                if cached_key == &key && *cached_mtime == mtime {
+                    return palette.clone();
+                }
+            }
+        }
+        let palette = M3Palette::from_scss_file(&path).unwrap_or_default();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((key, mtime, palette.clone()));
+        }
+        palette
+    }
+
+    /// Resolve a complete theme from the personalization section.
+    pub fn from_personalization(p: &Personalization) -> Self {
+        let mut palette = Self::base_palette(p);
 
         palette.apply_overrides(&p.colors);
 

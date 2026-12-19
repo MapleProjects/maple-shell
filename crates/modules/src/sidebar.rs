@@ -19,9 +19,16 @@ pub fn spec() -> maple_core::Spec {
     .size(Some(460), None)
     .keyboard(KeyboardInteractivity::OnDemand)
     .exclusive_zone(-1)
+    // Leave room for the right-side dock: the sidebar used to cover it, so
+    // clicking the dock icon again could not close the panel.
+    .margin(0, DOCK_RESERVE, 0, 0)
     .tick(std::time::Duration::from_secs(1))
-    .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar."])
+    .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar.", "theme."])
 }
+
+/// Horizontal space reserved for the right-side dock, so the sidebar never
+/// covers it.
+const DOCK_RESERVE: i32 = 44;
 
 /// Design width of the sidebar at scale 1.0.
 const SIDEBAR_WIDTH: f64 = 460.0;
@@ -45,8 +52,37 @@ enum Action {
     SliderVolume,
     SliderBrightness,
     OpenWifiMenu,
-    TogglePomodoro,
+    /// Connect (or pair) the Bluetooth device with this MAC.
+    ConnectBluetooth(String),
+    /// Turn the Wi-Fi radio on or off from the expanded panel's switch.
+    SetWifiEnabled(bool),
+    /// Turn the Bluetooth radio on or off from the expanded panel's switch.
+    SetBluetoothEnabled(bool),
+    /// Open the settings panel.
+    OpenSettings,
     Close,
+}
+
+/// A Bluetooth device as published by the provider.
+#[derive(Debug, Clone, Default)]
+struct BtDevice {
+    mac: String,
+    name: String,
+    paired: bool,
+    connected: bool,
+}
+
+/// Base index for Bluetooth row hover tracking (above the quick toggles).
+const BT_HIT_BASE: usize = 500;
+
+/// Sentinel hover index for the header's settings button.
+const SETTINGS_HIT: usize = 900;
+
+/// The expandable detail panels under the quick toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickPanel {
+    Wifi,
+    Bluetooth,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +96,8 @@ struct SidebarState {
     bluetooth_enabled: bool,
     bluetooth_available: bool,
     bluetooth_icon: String,
+    /// Devices BlueZ knows about, connected first.
+    bluetooth_devices: Vec<BtDevice>,
     battery_percent: Option<u8>,
     battery_charging: bool,
     dnd: bool,
@@ -74,15 +112,18 @@ pub struct Sidebar {
     theme: Theme,
     /// Notification history read from the notifications module's state file.
     notifications: Vec<NotifEntry>,
+    /// MACs of the Bluetooth rows drawn this frame, in draw order.
+    bt_hits: Vec<String>,
+    /// Which detail list is expanded under the quick toggles. Android's
+    /// quick-settings behaviour: tapping a tile opens its panel instead of
+    /// dumping every network and device into the sidebar at once.
+    expanded: Option<QuickPanel>,
     /// Index of the quick toggle under the pointer.
     hovered: Option<usize>,
     /// Rects of the quick toggles recorded during draw.
     toggle_rects: Vec<(f64, f64, f64, f64)>,
     /// Slide-in progress 0..1.
     anim: f32,
-    /// Pomodoro timer state.
-    pomodoro_running: bool,
-    pomodoro_left: u32,
 }
 
 /// A notification as stored by the notifications module.
@@ -128,8 +169,8 @@ impl Sidebar {
             hovered: None,
             toggle_rects: Vec::new(),
             anim: 1.0,
-            pomodoro_running: false,
-            pomodoro_left: 25 * 60,
+            bt_hits: Vec::new(),
+            expanded: None,
         }
     }
 
@@ -177,8 +218,20 @@ impl Module for Sidebar {
         let margin = theme.sizes.hyprland_gaps_out as f64;
         let radius = (theme.rounding.screen_rounding as f64 - margin + 5.0).max(0.0);
 
-        // Panel background (layer 0, same as end4-pC sidebar).
-        fill_rounded(cr, margin, margin, w - margin * 2.0, h - margin * 2.0, radius, theme.colors.layer0);
+        // Panel background. `layer0` carries the user's background
+        // transparency, which at 60%+ left the sidebar unreadable over a busy
+        // wallpaper. The panel keeps a legibility floor: it never goes below
+        // `SIDEBAR_MIN_OPACITY`, so the text always has something to sit on.
+        // The floor is a constant, not a hardcoded colour, so the user's tint
+        // and palette still show through.
+        const SIDEBAR_MIN_OPACITY: f32 = 0.82;
+        let bg = theme.colors.layer0;
+        let bg = if bg.a < SIDEBAR_MIN_OPACITY {
+            bg.with_alpha(SIDEBAR_MIN_OPACITY)
+        } else {
+            bg
+        };
+        fill_rounded(cr, margin, margin, w - margin * 2.0, h - margin * 2.0, radius, bg);
 
         let pad = 10.0;
         let inner_x = margin + pad;
@@ -219,37 +272,102 @@ impl Module for Sidebar {
             Some(inner_w - avatar - 12.0),
             true,
         );
+        // Settings shortcut in the header, right-aligned: the sidebar is where
+        // the user lands from the dock, so it needs a way into Ajustes.
+        let gear = theme.px(36.0);
+        let gx = inner_x + inner_w - gear;
+        let gy = y + (avatar - gear) / 2.0;
+        let gear_hovered = self.hovered == Some(SETTINGS_HIT);
+        if gear_hovered {
+            fill_rounded(cr, gx, gy, gear, gear, gear / 2.0, theme.colors.layer2_hover);
+        }
+        draw_icon(
+            cr,
+            theme,
+            "settings",
+            theme.px(20.0),
+            theme.colors.on_layer1,
+            1.0,
+            gx + gear / 2.0,
+            gy + gear / 2.0,
+        );
+        self.hits.push(Hit {
+            x: gx,
+            y: gy,
+            w: gear,
+            h: gear,
+            action: Action::OpenSettings,
+        });
         y += avatar + 14.0;
 
-        // ---- Quick toggles grid (2 columns) ----
-        let toggles: [(&str, &str, bool, Action); 4] = [
-            ("wifi", "Wi-Fi", self.state.wifi_enabled, Action::ToggleWifi),
-            ("bluetooth", "Bluetooth", self.state.bluetooth_enabled, Action::ToggleBluetooth),
-            ("do_not_disturb_on", "No molestar", self.state.dnd, Action::ToggleDnd),
-            ("nightlight", "Luz nocturna", self.state.night_light, Action::ToggleNightLight),
+        // ---- Quick toggles grid (Android / Material 3) ----
+        // end4-pC's `AndroidQuickToggleButton`: OFF is a pill (radius = h/2) on
+        // layer2 with the icon in a layer3 circle; ON is a rounded rectangle
+        // (radius = large) filled with primary and the icon in an on-primary
+        // circle. The label sits under the icon, left aligned.
+        let toggles: [(&str, &str, bool, Action, Option<QuickPanel>); 4] = [
+            ("wifi", "Wi-Fi", self.state.wifi_enabled, Action::ToggleWifi, Some(QuickPanel::Wifi)),
+            (
+                "bluetooth",
+                "Bluetooth",
+                self.state.bluetooth_enabled,
+                Action::ToggleBluetooth,
+                Some(QuickPanel::Bluetooth),
+            ),
+            ("do_not_disturb_on", "No molestar", self.state.dnd, Action::ToggleDnd, None),
+            ("nightlight", "Luz nocturna", self.state.night_light, Action::ToggleNightLight, None),
         ];
         let cols = 2usize;
-        let gap = 8.0;
+        let gap = theme.px(6.0);
         let tile_w = (inner_w - gap) / cols as f64;
         let tile_h = theme.px(64.0);
-        for (i, (icon, label, on, action)) in toggles.iter().enumerate() {
+        for (i, (icon, label, on, action, panel)) in toggles.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
             let tx = inner_x + col as f64 * (tile_w + gap);
             let ty = y + row as f64 * (tile_h + gap);
             let hovered = self.hovered == Some(i);
+            let expanded = panel.is_some() && self.expanded == *panel;
+
+            // OFF: pill. ON: rounded rect. Expanded keeps the ON shape so the
+            // tile reads as "open" while its list is showing.
+            let radius = if *on || expanded {
+                theme.rounding.large as f64
+            } else {
+                tile_h / 2.0
+            };
             let bg = if *on {
-                theme.colors.primary_container
+                if hovered {
+                    theme.colors.primary_hover
+                } else {
+                    theme.colors.primary
+                }
             } else if hovered {
                 theme.colors.layer2_hover
             } else {
-                theme.colors.layer1
+                theme.colors.layer2
             };
-            fill_rounded(cr, tx, ty, tile_w, tile_h, theme.rounding.normal as f64, bg);
-            if hovered {
-            }
-            let fg = if *on { theme.colors.on_primary_container } else { theme.colors.on_layer1 };
-            draw_icon(cr, theme, icon, 22.0, fg, 1.0, tx + 26.0, ty + 24.0);
+            fill_rounded(cr, tx, ty, tile_w, tile_h, radius, bg);
+
+            // Icon inside its own circle, like the Android tile. The circle is
+            // a solid layer3 (off) / on-primary tint (on) so it reads as a
+            // distinct chip instead of vanishing into the tile.
+            let circle = theme.px(30.0);
+            let cx_icon = tx + theme.px(9.0) + circle / 2.0;
+            let cy_icon = ty + theme.px(7.0) + circle / 2.0;
+            let circle_bg = if *on {
+                theme.colors.on_primary
+            } else {
+                theme.colors.layer3
+            };
+            fill_rounded(cr, cx_icon - circle / 2.0, cy_icon - circle / 2.0, circle, circle, circle / 2.0, circle_bg);
+            // The glyph contrasts against the chip, not against the tile.
+            let icon_fg = if *on { theme.colors.primary } else { theme.colors.on_layer3 };
+            draw_icon(cr, theme, icon, theme.px(17.0), icon_fg, 1.0, cx_icon, cy_icon);
+
+            // Label under the icon, left aligned with it and clipped to the
+            // tile: it used to overflow the rounded corner.
+            let fg = if *on { theme.colors.on_primary } else { theme.colors.on_layer2 };
             draw_text(
                 cr,
                 label,
@@ -258,15 +376,150 @@ impl Module for Sidebar {
                 pango::Weight::Medium,
                 fg,
                 1.0,
-                tx + 12.0,
-                ty + 42.0,
-                Some(tile_w - 24.0),
+                tx + theme.px(9.0),
+                ty + tile_h - theme.px(24.0),
+                Some(tile_w - theme.px(18.0)),
                 true,
             );
+
             self.hits.push(Hit { x: tx, y: ty, w: tile_w, h: tile_h, action: action.clone() });
             self.toggle_rects.push((tx, ty, tile_w, tile_h));
         }
-        y += 2.0 * (tile_h + gap) + 6.0;
+        y += 2.0 * (tile_h + gap) + theme.px(6.0);
+
+        // ---- Expandable detail panel (Android quick-settings behaviour) ----
+        // Tapping the Wi-Fi or Bluetooth tile opens its list here instead of
+        // dumping every network and device into the sidebar permanently. The
+        // panel starts with a switch row so the radio can be turned on/off
+        // without leaving the list.
+        if let Some(panel) = self.expanded {
+            let (title, enabled, toggle_action) = match panel {
+                QuickPanel::Wifi => (
+                    "Wi-Fi",
+                    self.state.wifi_enabled,
+                    Action::SetWifiEnabled(!self.state.wifi_enabled),
+                ),
+                QuickPanel::Bluetooth => (
+                    "Bluetooth",
+                    self.state.bluetooth_enabled,
+                    Action::SetBluetoothEnabled(!self.state.bluetooth_enabled),
+                ),
+            };
+            let head_h = theme.px(44.0);
+            fill_rounded(cr, inner_x, y, inner_w, head_h, theme.rounding.normal as f64, theme.colors.layer1);
+            draw_text(
+                cr,
+                title,
+                &theme.fonts.family.title,
+                theme.fonts.size.small as f64,
+                pango::Weight::Semibold,
+                theme.colors.on_layer1,
+                1.0,
+                inner_x + theme.px(14.0),
+                y + theme.px(12.0),
+                Some(inner_w - theme.px(80.0)),
+                true,
+            );
+            // Switch on the right of the header row.
+            let sw_w = theme.px(44.0);
+            let sw_h = theme.px(24.0);
+            let sx = inner_x + inner_w - sw_w - theme.px(12.0);
+            let sy = y + (head_h - sw_h) / 2.0;
+            let sw_bg = if enabled { theme.colors.primary } else { theme.colors.layer3 };
+            fill_rounded(cr, sx, sy, sw_w, sw_h, sw_h / 2.0, sw_bg);
+            let knob = theme.px(18.0);
+            let kx = if enabled { sx + sw_w - knob - theme.px(3.0) } else { sx + theme.px(3.0) };
+            fill_rounded(cr, kx, sy + theme.px(3.0), knob, knob, knob / 2.0, theme.colors.on_primary);
+            self.hits.push(Hit {
+                x: sx - theme.px(6.0),
+                y,
+                w: sw_w + theme.px(12.0),
+                h: head_h,
+                action: toggle_action,
+            });
+            y += head_h + theme.px(6.0);
+        }
+
+        // ---- Bluetooth devices ----
+        // Only when the radio is on: an empty list under a disabled toggle is
+        // noise. Each row shows the device name, its MAC and whether it is
+        // paired/connected; clicking a row pairs or connects it.
+        if self.expanded == Some(QuickPanel::Bluetooth)
+            && self.state.bluetooth_enabled
+            && !self.state.bluetooth_devices.is_empty()
+        {
+            let row_h = theme.px(38.0);
+            for dev in self.state.bluetooth_devices.clone() {
+                if y + row_h > h - theme.px(60.0) {
+                    break;
+                }
+                let hovered = self.hovered == Some(BT_HIT_BASE + self.bt_hits.len());
+                let bg = if dev.connected {
+                    theme.colors.primary_container
+                } else if hovered {
+                    theme.colors.layer2_hover
+                } else {
+                    theme.colors.layer1
+                };
+                fill_rounded(cr, inner_x, y, inner_w, row_h, theme.rounding.small as f64, bg);
+                let fg = if dev.connected {
+                    theme.colors.on_primary_container
+                } else {
+                    theme.colors.on_layer1
+                };
+                let icon = if dev.connected {
+                    "bluetooth_connected"
+                } else if dev.paired {
+                    "bluetooth"
+                } else {
+                    "bluetooth_searching"
+                };
+                draw_icon(cr, theme, icon, theme.px(16.0), fg, 1.0, inner_x + theme.px(18.0), y + row_h / 2.0);
+                draw_text(
+                    cr,
+                    &dev.name,
+                    &theme.fonts.family.main,
+                    theme.fonts.size.small as f64,
+                    pango::Weight::Medium,
+                    fg,
+                    1.0,
+                    inner_x + theme.px(34.0),
+                    y + theme.px(5.0),
+                    Some(inner_w - theme.px(50.0)),
+                    true,
+                );
+                let state_label = if dev.connected {
+                    "conectado"
+                } else if dev.paired {
+                    "emparejado"
+                } else {
+                    &dev.mac
+                };
+                draw_text(
+                    cr,
+                    state_label,
+                    &theme.fonts.family.numbers,
+                    theme.fonts.size.smallest as f64,
+                    pango::Weight::Normal,
+                    fg,
+                    0.6,
+                    inner_x + theme.px(34.0),
+                    y + theme.px(20.0),
+                    Some(inner_w - theme.px(50.0)),
+                    true,
+                );
+                self.bt_hits.push(dev.mac.clone());
+                self.hits.push(Hit {
+                    x: inner_x,
+                    y,
+                    w: inner_w,
+                    h: row_h,
+                    action: Action::ConnectBluetooth(dev.mac.clone()),
+                });
+                y += row_h + theme.px(4.0);
+            }
+            y += theme.px(4.0);
+        }
 
         // ---- Sliders: volume + brightness ----
         y = self.draw_slider(cr, theme, inner_x, y, inner_w, "Volumen", self.state.volume, Action::SliderVolume);
@@ -306,45 +559,12 @@ impl Module for Sidebar {
         }
         y += 30.0;
 
-        // ---- Calendar + pomodoro ----
+        // ---- Calendar ----
         let cal_h = theme.px(150.0);
         if y + cal_h < h - theme.px(120.0) {
             fill_rounded(cr, inner_x, y, inner_w, cal_h, theme.rounding.normal as f64, theme.colors.layer1);
             self.draw_calendar(cr, theme, inner_x + theme.px(10.0), y + theme.px(8.0), inner_w - theme.px(20.0));
             y += cal_h + theme.px(8.0);
-        }
-
-        // Pomodoro row.
-        let pomo_h = theme.px(44.0);
-        if y + pomo_h < h - theme.px(80.0) {
-            fill_rounded(cr, inner_x, y, inner_w, pomo_h, theme.rounding.normal as f64, theme.colors.layer1);
-            draw_icon(cr, theme, "timer", theme.px(18.0), theme.colors.on_layer1, 0.8, inner_x + theme.px(22.0), y + pomo_h / 2.0);
-            let label = if self.pomodoro_running {
-                format!("Pomodoro {:02}:{:02}", self.pomodoro_left / 60, self.pomodoro_left % 60)
-            } else {
-                "Pomodoro 25:00".to_string()
-            };
-            draw_text(
-                cr,
-                &label,
-                &theme.fonts.family.main,
-                theme.fonts.size.small as f64,
-                pango::Weight::Medium,
-                theme.colors.on_layer1,
-                1.0,
-                inner_x + theme.px(40.0),
-                y + theme.px(12.0),
-                Some(inner_w - theme.px(60.0)),
-                true,
-            );
-            self.hits.push(Hit {
-                x: inner_x,
-                y,
-                w: inner_w,
-                h: pomo_h,
-                action: Action::TogglePomodoro,
-            });
-            y += pomo_h + theme.px(8.0);
         }
 
         // ---- Notifications area ----
@@ -446,6 +666,22 @@ impl Module for Sidebar {
                     self.state.bluetooth_available = msg.payload["available"].as_bool().unwrap_or(false);
                     self.state.bluetooth_enabled = msg.payload["enabled"].as_bool().unwrap_or(false);
                     self.state.bluetooth_icon = msg.payload["icon"].as_str().unwrap_or("bluetooth_disabled").to_string();
+                    self.state.bluetooth_devices = msg.payload["devices"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|d| {
+                                    let mac = d["mac"].as_str()?.to_string();
+                                    Some(BtDevice {
+                                        name: d["name"].as_str().unwrap_or(&mac).to_string(),
+                                        paired: d["paired"].as_bool().unwrap_or(false),
+                                        connected: d["connected"].as_bool().unwrap_or(false),
+                                        mac,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Flow::Redraw
                 }
                 "battery.state" => {
@@ -463,11 +699,37 @@ impl Module for Sidebar {
                 if let Some(hit) = self.hits.iter().find(|h| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h).cloned() {
                     match hit.action {
                         Action::ToggleWifi => {
-                            self.state.wifi_enabled = !self.state.wifi_enabled;
-                            maple_providers::network::set_wifi_enabled(self.state.wifi_enabled);
+                            // Android behaviour: the tile expands its panel.
+                            // The switch inside the panel is what turns the
+                            // radio on and off.
+                            self.expanded = if self.expanded == Some(QuickPanel::Wifi) {
+                                None
+                            } else {
+                                Some(QuickPanel::Wifi)
+                            };
                         }
                         Action::ToggleBluetooth => {
-                            maple_providers::bluetooth::toggle_power();
+                            self.expanded = if self.expanded == Some(QuickPanel::Bluetooth) {
+                                None
+                            } else {
+                                Some(QuickPanel::Bluetooth)
+                            };
+                        }
+                        Action::SetWifiEnabled(on) => {
+                            self.state.wifi_enabled = on;
+                            maple_providers::network::set_wifi_enabled(on);
+                        }
+                        Action::SetBluetoothEnabled(on) => {
+                            if on != self.state.bluetooth_enabled {
+                                maple_providers::bluetooth::toggle_power();
+                            }
+                        }
+                        Action::ConnectBluetooth(mac) => {
+                            // Pair first (harmless when already paired), then
+                            // connect. Both are async in BlueZ, so the provider
+                            // refresh picks up the new state a moment later.
+                            let _ = Command::new("bluetoothctl").args(["pair", &mac]).output();
+                            let _ = Command::new("bluetoothctl").args(["connect", &mac]).output();
                         }
                         Action::ToggleDnd => {
                             self.state.dnd = !self.state.dnd;
@@ -486,11 +748,14 @@ impl Module for Sidebar {
                                 ));
                             }
                         }
-                        Action::TogglePomodoro => {
-                            self.pomodoro_running = !self.pomodoro_running;
-                            if !self.pomodoro_running {
-                                self.pomodoro_left = 25 * 60;
-                            }
+                        Action::OpenSettings => {
+                            let exe = std::env::current_exe()
+                                .unwrap_or_else(|_| std::path::PathBuf::from("maple-shell"));
+                            let _ = Command::new(exe)
+                                .arg("toggle-settings")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
                         }
                         Action::Close => return Flow::Exit,
                         slider => {
@@ -547,28 +812,6 @@ impl Module for Sidebar {
             ModuleEvent::AnimTick(t) => {
                 self.anim = t;
                 Flow::Redraw
-            }
-            ModuleEvent::Tick => {
-                if self.pomodoro_running && self.pomodoro_left > 0 {
-                    self.pomodoro_left -= 1;
-                    if self.pomodoro_left == 0 {
-                        self.pomodoro_running = false;
-                        if let Ok(mut c) = maple_ipc::Client::connect_default() {
-                            let _ = c.publish(&maple_ipc::Message::new(
-                                "notifications.push",
-                                serde_json::json!({
-                                    "id": 0,
-                                    "app": "maple-shell",
-                                    "summary": "Pomodoro completado",
-                                    "body": "Toma un descanso",
-                                    "urgency": 1,
-                                }),
-                            ));
-                        }
-                    }
-                    return Flow::Redraw;
-                }
-                Flow::Idle
             }
             ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
             _ => Flow::Idle,
@@ -711,6 +954,17 @@ impl Sidebar {
         action: Action,
     ) -> f64 {
         let v = value.clamp(0.0, 1.0);
+        // Android quick-settings slider: icon on the left, label and value on
+        // the same line, then a thick rounded track with a large knob. Every
+        // dimension goes through `theme.px` so the sidebar scale applies.
+        let icon = match action {
+            Action::SliderVolume => "volume_up",
+            Action::SliderBrightness => "brightness_medium",
+            _ => "tune",
+        };
+        let icon_size = theme.px(18.0);
+        draw_icon(cr, theme, icon, icon_size, theme.colors.on_layer1, 1.0, x + icon_size / 2.0, y + theme.px(9.0));
+        let text_x = x + icon_size + theme.px(10.0);
         draw_text(
             cr,
             label,
@@ -719,21 +973,61 @@ impl Sidebar {
             pango::Weight::Medium,
             theme.colors.on_layer1,
             1.0,
-            x,
+            text_x,
             y,
-            Some(w - 60.0),
+            Some(w - (text_x - x) - theme.px(50.0)),
             true,
         );
         let pct = format!("{:.0}%", v * 100.0);
-        let (pw, _) = measure_text(&pct, &theme.fonts.family.numbers, theme.fonts.size.small as f64, pango::Weight::Medium);
-        draw_text(cr, &pct, &theme.fonts.family.numbers, theme.fonts.size.small as f64, pango::Weight::Medium, theme.colors.on_layer1, 0.8, x + w - pw, y, None, false);
-        let track_y = y + 24.0;
-        let track_h = 8.0;
-        fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, theme.colors.layer2);
-        fill_rounded(cr, x, track_y, w * v, track_h, track_h / 2.0, theme.colors.primary);
-        let knob = 18.0;
-        fill_rounded(cr, x + w * v - knob / 2.0, track_y + track_h / 2.0 - knob / 2.0, knob, knob, knob / 2.0, theme.colors.primary);
-        self.hits.push(Hit { x, y: track_y - 8.0, w, h: track_h + 16.0, action });
-        y + 52.0
+        let (pw, _) = measure_text(
+            &pct,
+            &theme.fonts.family.numbers,
+            theme.fonts.size.small as f64,
+            pango::Weight::Medium,
+        );
+        draw_text(
+            cr,
+            &pct,
+            &theme.fonts.family.numbers,
+            theme.fonts.size.small as f64,
+            pango::Weight::Medium,
+            theme.colors.on_layer1,
+            0.7,
+            x + w - pw,
+            y,
+            None,
+            false,
+        );
+
+        // Track: 12px tall, fully rounded, primary fill up to the value.
+        let track_y = y + theme.px(26.0);
+        let track_h = theme.px(12.0);
+        fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, theme.colors.layer3);
+        if v > 0.0 {
+            fill_rounded(cr, x, track_y, (w * v).max(track_h), track_h, track_h / 2.0, theme.colors.primary);
+        }
+        // Knob: a tall pill at the value position, like Android's.
+        let knob_w = theme.px(4.0);
+        let knob_h = theme.px(20.0);
+        let kx = (x + w * v - knob_w / 2.0).clamp(x, x + w - knob_w);
+        fill_rounded(
+            cr,
+            kx,
+            track_y + track_h / 2.0 - knob_h / 2.0,
+            knob_w,
+            knob_h,
+            knob_w / 2.0,
+            theme.colors.on_primary,
+        );
+
+        // The whole row is the target so a click anywhere moves the slider.
+        self.hits.push(Hit {
+            x,
+            y: y - theme.px(4.0),
+            w,
+            h: theme.px(52.0),
+            action,
+        });
+        y + theme.px(56.0)
     }
 }
