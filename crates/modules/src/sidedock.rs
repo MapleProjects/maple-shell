@@ -40,7 +40,7 @@ pub fn spec() -> maple_core::Spec {
     // No exclusive zone: the dock must NOT push windows away.
     .exclusive_zone(-1)
     .tick(std::time::Duration::from_secs(2))
-    .topics(&["network.", "bluetooth.", "notifications.", "theme.", "sidedock."])
+    .topics(&["network.", "bluetooth.", "notifications.", "audio.", "theme.", "sidedock.", "hyprland.fullscreen"])
 }
 
 /// One icon in the dock.
@@ -50,6 +50,8 @@ pub enum Item {
     Ethernet,
     Bluetooth,
     Notifications,
+    /// Volume: shows the current level and opens the sidebar's slider.
+    Volume,
     Settings,
     Power,
 }
@@ -61,6 +63,7 @@ impl Item {
             "ethernet" => Some(Item::Ethernet),
             "bluetooth" => Some(Item::Bluetooth),
             "notifications" => Some(Item::Notifications),
+            "volume" => Some(Item::Volume),
             "settings" => Some(Item::Settings),
             "power" => Some(Item::Power),
             _ => None,
@@ -74,6 +77,7 @@ impl Item {
             Item::Ethernet => "ethernet",
             Item::Bluetooth => "bluetooth",
             Item::Notifications => "notifications",
+            Item::Volume => "volume",
             Item::Settings => "settings",
             Item::Power => "power",
         }
@@ -87,7 +91,9 @@ fn default_items() -> Vec<Item> {
         Item::Ethernet,
         Item::Bluetooth,
         Item::Notifications,
+        Item::Volume,
         Item::Settings,
+        Item::Power,
     ]
 }
 
@@ -100,6 +106,10 @@ struct State {
     bluetooth_enabled: bool,
     bluetooth_icon: String,
     unread: u32,
+    volume: f64,
+    muted: bool,
+    /// A fullscreen game owns the screen: the dock hides itself.
+    fullscreen: bool,
 }
 
 pub struct SideDock {
@@ -193,6 +203,16 @@ impl SideDock {
                 };
                 (icon, theme.colors.on_layer1, self.state.unread > 0)
             }
+            Item::Volume => {
+                let icon = if self.state.muted || self.state.volume <= 0.01 {
+                    "volume_off"
+                } else if self.state.volume < 0.4 {
+                    "volume_down"
+                } else {
+                    "volume_up"
+                };
+                (icon, theme.colors.on_layer1, false)
+            }
             Item::Settings => ("settings", theme.colors.on_layer1, false),
             Item::Power => ("power_settings_new", theme.colors.on_layer1, false),
         }
@@ -205,6 +225,22 @@ impl SideDock {
             .filter(|i| **i != Item::Ethernet || self.state.ethernet)
             .cloned()
             .collect()
+    }
+
+    /// Re-read the dock's own settings from disk.
+    fn reload_config(&mut self) {
+        let Ok(cfg) = maple_config::Config::load() else { return };
+        let sd = &cfg.modules.sidedock;
+        let items: Vec<Item> = sd
+            .items
+            .iter()
+            .filter_map(|s| Item::from_str(s))
+            .collect();
+        if !items.is_empty() {
+            self.items = items;
+        }
+        self.opacity = sd.opacity.clamp(0.0, 1.0);
+        self.background = sd.background.as_deref().and_then(maple_theme::Rgba::from_hex);
     }
 
     fn toggle_sidebar() {
@@ -250,6 +286,9 @@ impl Module for SideDock {
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
         let theme = &theme.for_component("sidedock");
         self.hits.clear();
+        if self.state.fullscreen {
+            return;
+        }
         let w = size.width as f64;
         let h = size.height as f64;
 
@@ -344,7 +383,11 @@ impl Module for SideDock {
     }
 
     fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
-        InputRegion::Full
+        if self.state.fullscreen {
+            InputRegion::Empty
+        } else {
+            InputRegion::Full
+        }
     }
 
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
@@ -377,7 +420,7 @@ impl Module for SideDock {
                     // Every status icon opens the sidebar: that is where the
                     // Wi-Fi, Bluetooth and notification detail lives.
                     Some(Item::Wifi) | Some(Item::Ethernet) | Some(Item::Bluetooth)
-                    | Some(Item::Notifications) => {
+                    | Some(Item::Notifications) | Some(Item::Volume) => {
                         Self::toggle_sidebar();
                         Flow::Redraw
                     }
@@ -410,13 +453,29 @@ impl Module for SideDock {
                         .to_string();
                     Flow::Redraw
                 }
+                "hyprland.fullscreen" => {
+                    self.state.fullscreen = msg.payload["active"].as_bool().unwrap_or(false);
+                    Flow::Redraw
+                }
+                "audio.state" => {
+                    self.state.volume = msg.payload["volume"].as_f64().unwrap_or(0.0);
+                    self.state.muted = msg.payload["muted"].as_bool().unwrap_or(false);
+                    Flow::Redraw
+                }
                 "notifications.state" => {
                     self.state.unread = msg.payload["unread"].as_u64().unwrap_or(0) as u32;
                     Flow::Redraw
                 }
                 _ => Flow::Idle,
             },
-            ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
+            // The dock's item list, opacity and colour live in the config, so
+            // a change made in Ajustes has to be re-read here: the module only
+            // loaded them once at startup.
+            ModuleEvent::ThemeChanged(_) => {
+                self.reload_config();
+                Flow::Redraw
+            }
+            ModuleEvent::Configure(_) => Flow::Redraw,
             _ => Flow::Idle,
         }
     }

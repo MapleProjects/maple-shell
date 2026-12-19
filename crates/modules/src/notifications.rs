@@ -271,7 +271,7 @@ pub fn spec() -> maple_core::Spec {
         _ => Anchor::TOP | Anchor::RIGHT,
     };
     maple_core::Spec::new("maple-notifications", Layer::Overlay, anchor)
-        .size(Some(410), Some(400))
+        .size(Some(440), Some(400))
         .keyboard(KeyboardInteractivity::None)
         .exclusive_zone(-1)
         .tick(Duration::from_millis(500))
@@ -282,12 +282,32 @@ impl Module for Notifications {
     fn init(&mut self, _theme: &Theme, _size: SurfaceSize) {}
 
     /// Empty stack must not steal clicks from the windows below.
+    /// Only the notification cards accept input, never the whole surface.
+    ///
+    /// The surface is 410x400 but the cards occupy a fraction of it. Returning
+    /// `Full` whenever any notification existed made this layer swallow every
+    /// click in that rectangle — including clicks meant for the windows
+    /// underneath — which is why the mouse "stopped interacting with any
+    /// program" while an old Discord notification sat in the list.
     fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
-        if self.groups.is_empty() {
-            InputRegion::Empty
-        } else {
-            InputRegion::Full
+        if self.groups.is_empty() || self.hits.is_empty() {
+            return InputRegion::Empty;
         }
+        // Merge the card rects into the region. `hits` is rebuilt every frame
+        // in `draw`, so it always matches what is on screen.
+        let rects: Vec<(i32, i32, i32, i32)> = self
+            .hits
+            .iter()
+            .map(|h| {
+                (
+                    h.x.floor() as i32,
+                    h.y.floor() as i32,
+                    h.w.ceil() as i32,
+                    h.h.ceil() as i32,
+                )
+            })
+            .collect();
+        InputRegion::Rects(rects)
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
@@ -297,13 +317,17 @@ impl Module for Notifications {
         self.hits.clear();
         self.size = size;
         let w = size.width as f64;
+        // One margin value for every edge. The cards used to start at y=0
+        // while the right edge had `hyprland_gaps_out`, so the stack looked
+        // glued to the top of the screen and narrower than the surface.
         let margin = theme.sizes.hyprland_gaps_out as f64;
         let card_w = w - margin * 2.0;
         let gap = theme.px(8.0);
         let radius = theme.rounding.normal as f64;
         let is_bottom = self.config.position.starts_with("bottom");
 
-        // Lay out groups from the anchored edge inward.
+        // Lay out groups from the anchored edge inward, with the same margin
+        // on the anchored edge as on the sides.
         let mut cursor = margin;
         for (gi, group) in self.groups.iter().enumerate() {
             let n = &group.items[0].n;

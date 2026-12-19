@@ -5,6 +5,7 @@
 //! runtime handles buffer allocation, damage tracking, output scale, keyboard
 //! and pointer events, and re-renders only when the module marks itself dirty.
 
+pub mod appicon;
 pub mod render;
 
 use anyhow::Result;
@@ -128,6 +129,9 @@ pub enum ModuleEvent {
     PointerRelease(u32, f64, f64),
     /// Pointer left the surface.
     PointerLeave,
+    /// Keyboard focus left the surface: the user interacted with something
+    /// else. Popup-like modules close themselves on this.
+    FocusLost,
     /// Scroll wheel: positive = up, negative = down.
     Scroll(f64),
     /// A message arrived from the IPC bus.
@@ -733,6 +737,12 @@ impl KeyboardHandler for LayerApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Keyboard focus left our surface: the user clicked somewhere else.
+        // Modules that behave like a popup (the sidebar) close themselves on
+        // this event. Doing it here instead of with a full-screen input
+        // surface is what keeps the desktop clickable.
+        let flow = self.module.event(ModuleEvent::FocusLost, &self.theme);
+        self.apply_flow(flow);
     }
     fn press_key(
         &mut self,

@@ -137,32 +137,37 @@ impl ColorTokens {
         let layer0_active = layer0.mix(on_layer0, 0.8).transparentize(ct);
         let layer0_border = m3.outline_variant.mix(layer0, 0.4);
 
+        // `solve_overlay` returns an OPAQUE colour (a = 1.0) because it blends
+        // two surfaces. That made layer1..layer4 ignore the content
+        // transparency entirely: the slider only ever affected layer0, so
+        // "transparency" looked like it did nothing on every card and panel.
+        // Each layer now carries the content alpha on top of the blend.
         let layer1_base = m3.surface_container_low;
-        let layer1 = Rgba::solve_overlay(layer0_base, layer1_base, 1.0 - ct);
+        let layer1 = Rgba::solve_overlay(layer0_base, layer1_base, 1.0 - ct).with_alpha(1.0 - ct);
         let on_layer1 = m3.on_surface_variant;
         let on_layer1_inactive = on_layer1.mix(layer1, 0.45);
         let layer1_hover = layer1.mix(on_layer1, 0.92).transparentize(ct);
         let layer1_active = layer1.mix(on_layer1, 0.85).transparentize(ct);
 
         let layer2_base = m3.surface_container;
-        let layer2 = Rgba::solve_overlay(layer1_base, layer2_base, 1.0 - ct);
+        let layer2 = Rgba::solve_overlay(layer1_base, layer2_base, 1.0 - ct).with_alpha(1.0 - ct);
         let on_layer2 = m3.on_surface;
-        let layer2_hover = Rgba::solve_overlay(layer1_base, layer2_base.mix(on_layer2, 0.90), 1.0 - ct);
-        let layer2_active = Rgba::solve_overlay(layer1_base, layer2_base.mix(on_layer2, 0.80), 1.0 - ct);
-        let layer2_disabled = Rgba::solve_overlay(layer1_base, layer2_base.mix(m3.background, 0.8), 1.0 - ct);
+        let layer2_hover = Rgba::solve_overlay(layer1_base, layer2_base.mix(on_layer2, 0.90), 1.0 - ct).with_alpha(1.0 - ct);
+        let layer2_active = Rgba::solve_overlay(layer1_base, layer2_base.mix(on_layer2, 0.80), 1.0 - ct).with_alpha(1.0 - ct);
+        let layer2_disabled = Rgba::solve_overlay(layer1_base, layer2_base.mix(m3.background, 0.8), 1.0 - ct).with_alpha(1.0 - ct);
         let on_layer2_disabled = on_layer2.mix(m3.background, 0.4);
 
         let layer3_base = m3.surface_container_high;
-        let layer3 = Rgba::solve_overlay(layer2_base, layer3_base, 1.0 - ct);
+        let layer3 = Rgba::solve_overlay(layer2_base, layer3_base, 1.0 - ct).with_alpha(1.0 - ct);
         let on_layer3 = m3.on_surface;
-        let layer3_hover = Rgba::solve_overlay(layer2_base, layer3_base.mix(on_layer3, 0.90), 1.0 - ct);
-        let layer3_active = Rgba::solve_overlay(layer2_base, layer3_base.mix(on_layer3, 0.80), 1.0 - ct);
+        let layer3_hover = Rgba::solve_overlay(layer2_base, layer3_base.mix(on_layer3, 0.90), 1.0 - ct).with_alpha(1.0 - ct);
+        let layer3_active = Rgba::solve_overlay(layer2_base, layer3_base.mix(on_layer3, 0.80), 1.0 - ct).with_alpha(1.0 - ct);
 
         let layer4_base = m3.surface_container_highest;
-        let layer4 = Rgba::solve_overlay(layer3_base, layer4_base, 1.0 - ct);
+        let layer4 = Rgba::solve_overlay(layer3_base, layer4_base, 1.0 - ct).with_alpha(1.0 - ct);
         let on_layer4 = m3.on_surface;
-        let layer4_hover = Rgba::solve_overlay(layer3_base, layer4_base.mix(on_layer4, 0.90), 1.0 - ct);
-        let layer4_active = Rgba::solve_overlay(layer3_base, layer4_base.mix(on_layer4, 0.80), 1.0 - ct);
+        let layer4_hover = Rgba::solve_overlay(layer3_base, layer4_base.mix(on_layer4, 0.90), 1.0 - ct).with_alpha(1.0 - ct);
+        let layer4_active = Rgba::solve_overlay(layer3_base, layer4_base.mix(on_layer4, 0.80), 1.0 - ct).with_alpha(1.0 - ct);
 
         let primary = m3.primary;
         let primary_hover = primary.mix(layer1_hover, 0.87);

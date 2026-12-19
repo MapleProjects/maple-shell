@@ -48,6 +48,8 @@ enum Page {
     // --- Interfaz ---
     Bar,
     Panels,
+    /// Iconos y textos de la shell, todos en un sitio.
+    IconsAndText,
     // --- Sistema ---
     Notifications,
     Power,
@@ -62,13 +64,14 @@ enum Page {
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 13] = [
+    const ALL: [Page; 14] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
         Page::Wallpaper,
         Page::Bar,
         Page::Panels,
+        Page::IconsAndText,
         Page::Notifications,
         Page::Power,
         Page::Hyprland,
@@ -86,6 +89,7 @@ impl Page {
             Page::Wallpaper => "Fondo de pantalla",
             Page::Bar => "Barra",
             Page::Panels => "Paneles",
+            Page::IconsAndText => "Iconos y textos",
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
             Page::Hyprland => "Hyprland",
@@ -104,6 +108,7 @@ impl Page {
             Page::Wallpaper => "image",
             Page::Bar => "toast",
             Page::Panels => "dashboard",
+            Page::IconsAndText => "label",
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
             Page::Hyprland => "select_window_2",
@@ -122,6 +127,7 @@ impl Page {
             Page::Wallpaper => "Fondo de pantalla y comportamiento del escritorio",
             Page::Bar => "Contenido y disposición de la barra",
             Page::Panels => "Sidebar, dock, OSD y controles de medios",
+            Page::IconsAndText => "Iconos de aplicaciones, dock y etiquetas",
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
             Page::Hyprland => "Compositor: monitores, recarga y versión",
@@ -138,7 +144,7 @@ impl Page {
             Page::Personalization | Page::Accents | Page::Animations | Page::Wallpaper => {
                 Category::Appearance
             }
-            Page::Bar | Page::Panels => Category::Interface,
+            Page::Bar | Page::Panels | Page::IconsAndText => Category::Interface,
             Page::Notifications | Page::Power => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
             Page::Connections => Category::Connections,
@@ -218,6 +224,15 @@ struct Hit {
     action: Action,
 }
 
+/// Editable text fields in the settings panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextField {
+    /// Window-title substring for an icon override.
+    OverrideTitle,
+    /// Icon name (or absolute path) for an icon override.
+    OverrideIcon,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 enum Action {
@@ -226,6 +241,19 @@ enum Action {
     SelectCategory(Category),
     /// Go back to the category list.
     BackToCategories,
+    // Iconos y textos
+    /// Add or remove an icon from the right-side dock.
+    ToggleDockItem(String),
+    /// Use real application icons instead of Material Symbols.
+    ToggleRealAppIcons,
+    /// Delete a per-title icon override.
+    RemoveIconOverride(String),
+    /// Show or hide the workspace numbers.
+    ToggleWorkspaceNumbers,
+    /// Focus a text field so it captures keystrokes.
+    FocusField(TextField),
+    /// Commit the icon override currently typed in the fields.
+    AddIconOverride,
     // Personalización
     ToggleTransparency,
     ToggleAutomatic,
@@ -332,6 +360,13 @@ pub struct Settings {
     drag_track: Option<(f64, f64)>,
     /// Last time a preview `theme.changed` was published, to throttle it.
     last_preview_at: Option<std::time::Instant>,
+    /// Which text field has focus, if any. `None` = no field is capturing
+    /// keystrokes, so Escape still closes the panel.
+    focused_field: Option<TextField>,
+    /// Buffer of the icon-override title field.
+    override_title: String,
+    /// Buffer of the icon-override icon-name field.
+    override_icon: String,
 }
 
 impl Settings {
@@ -361,6 +396,9 @@ impl Settings {
             tracks: std::collections::HashMap::new(),
             drag_track: None,
             last_preview_at: None,
+            focused_field: None,
+            override_title: String::new(),
+            override_icon: String::new(),
         }
     }
 
@@ -739,7 +777,9 @@ impl Module for Settings {
                         &theme.fonts.family.main,
                         self.fs(theme.fonts.size.normal),
                         if active { pango::Weight::Semibold } else { pango::Weight::Normal },
-                        theme.colors.on_layer1,
+                        // The open category also tints its label: the pill
+                        // alone was easy to miss when the rail is long.
+                        if active { theme.colors.primary } else { theme.colors.on_layer1 },
                         1.0,
                         text_x,
                         nav_y + self.s(10.0),
@@ -1029,6 +1069,7 @@ impl Module for Settings {
             Page::Wallpaper => cy = self.draw_wallpaper(cr, theme, cx, cy, cw),
             Page::Bar => cy = self.draw_bar(cr, theme, cx, cy, cw),
             Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
+            Page::IconsAndText => cy = self.draw_icons_and_text(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
             Page::Connections => cy = self.draw_network(cr, theme, cx, cy, cw),
@@ -1371,6 +1412,48 @@ impl Module for Settings {
                             n.position = POS[(idx + 1) % POS.len()].to_string();
                             self.apply_live();
                         }
+                        Action::ToggleDockItem(id) => {
+                            let items = &mut self.config.modules.sidedock.items;
+                            if let Some(pos) = items.iter().position(|i| *i == id) {
+                                items.remove(pos);
+                            } else {
+                                items.push(id);
+                            }
+                            self.apply_live();
+                        }
+                        Action::ToggleRealAppIcons => {
+                            self.config.modules.bar.use_real_app_icons =
+                                !self.config.modules.bar.use_real_app_icons;
+                            self.apply_live();
+                        }
+                        Action::RemoveIconOverride(title) => {
+                            self.config.modules.bar.icon_overrides.titles.remove(&title);
+                            self.apply_live();
+                        }
+                        Action::FocusField(field) => {
+                            self.focused_field = Some(field);
+                        }
+                        Action::AddIconOverride => {
+                            let title = self.override_title.trim().to_lowercase();
+                            let icon = self.override_icon.trim().to_string();
+                            if !title.is_empty() && !icon.is_empty() {
+                                self.config
+                                    .modules
+                                    .bar
+                                    .icon_overrides
+                                    .titles
+                                    .insert(title, icon);
+                                self.override_title.clear();
+                                self.override_icon.clear();
+                                self.focused_field = None;
+                                self.apply_live();
+                            }
+                        }
+                        Action::ToggleWorkspaceNumbers => {
+                            let ws = &mut self.config.modules.bar.workspaces;
+                            ws.always_show_numbers = !ws.always_show_numbers;
+                            self.apply_live();
+                        }
                         Action::ToggleUpdates => {
                             self.config.updates.enabled = !self.config.updates.enabled;
                             self.apply_live();
@@ -1447,7 +1530,35 @@ impl Module for Settings {
                 Flow::Idle
             }
             ModuleEvent::Key(keysym, _) => {
-                if keysym == smithay_client_toolkit::seat::keyboard::Keysym::Escape {
+                use smithay_client_toolkit::seat::keyboard::Keysym;
+                // A focused text field swallows keys: Escape only blurs it, so
+                // typing never closes the whole panel by accident.
+                if let Some(field) = self.focused_field {
+                    let buf = match field {
+                        TextField::OverrideTitle => &mut self.override_title,
+                        TextField::OverrideIcon => &mut self.override_icon,
+                    };
+                    match keysym {
+                        Keysym::Escape => {
+                            self.focused_field = None;
+                        }
+                        Keysym::BackSpace => {
+                            buf.pop();
+                        }
+                        Keysym::Return | Keysym::KP_Enter => {
+                            self.focused_field = None;
+                        }
+                        _ => {
+                            if let Some(ch) = keysym.key_char() {
+                                if !ch.is_control() {
+                                    buf.push(ch);
+                                }
+                            }
+                        }
+                    }
+                    return Flow::Redraw;
+                }
+                if keysym == Keysym::Escape {
                     return Flow::Exit;
                 }
                 Flow::Idle
@@ -1840,6 +1951,305 @@ impl Settings {
             cy += self.s(8.0);
         }
         cy
+    }
+
+    /// Iconos y textos: todo lo que el usuario puede renombrar o reiconizar,
+    /// reunido en un solo sitio en vez de repartido por otras páginas.
+    fn draw_icons_and_text(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+
+        // --- Iconos del dock derecho ---
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Dock derecho");
+        let dock_items = [
+            ("wifi", "Wi-Fi"),
+            ("ethernet", "Ethernet"),
+            ("bluetooth", "Bluetooth"),
+            ("notifications", "Notificaciones"),
+            ("volume", "Volumen"),
+            ("settings", "Ajustes"),
+            ("power", "Apagar"),
+        ];
+        for (id, label) in dock_items {
+            let on = self.config.modules.sidedock.items.iter().any(|i| i == id);
+            cy = self.draw_toggle(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                label,
+                on,
+                Action::ToggleDockItem(id.to_string()),
+            );
+        }
+
+        // --- Iconos de aplicaciones ---
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Iconos de aplicaciones");
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Usar el icono real de cada aplicación",
+            self.config.modules.bar.use_real_app_icons,
+            Action::ToggleRealAppIcons,
+        );
+        draw_text(
+            cr,
+            "Los juegos de Wine/Proton comparten la clase steam_proton: se resuelven por título.",
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.smallest),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.6,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(24.0);
+
+        // Overrides por título (lo que hace funcionar a los juegos Proton).
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Iconos por título de ventana");
+        let mut titles: Vec<(String, String)> = self
+            .config
+            .modules
+            .bar
+            .icon_overrides
+            .titles
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        titles.sort();
+        if titles.is_empty() {
+            draw_text(
+                cr,
+                "Sin overrides. Añade uno para que un juego use su icono propio.",
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Normal,
+                theme.colors.on_layer1,
+                0.55,
+                x,
+                cy,
+                Some(w),
+                true,
+            );
+            cy += self.s(28.0);
+        } else {
+            for (title, icon) in titles {
+                let row_h = self.s(40.0);
+                fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, theme.colors.layer1);
+                draw_text(
+                    cr,
+                    &title,
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.small),
+                    pango::Weight::Medium,
+                    theme.colors.on_layer1,
+                    1.0,
+                    x + self.s(12.0),
+                    cy + self.s(6.0),
+                    Some(w * 0.55),
+                    true,
+                );
+                draw_text(
+                    cr,
+                    &icon,
+                    &theme.fonts.family.monospace,
+                    self.fs(theme.fonts.size.smallest),
+                    pango::Weight::Normal,
+                    theme.colors.on_layer1,
+                    0.6,
+                    x + self.s(12.0),
+                    cy + self.s(22.0),
+                    Some(w * 0.55),
+                    true,
+                );
+                // Remove button.
+                let bw = self.s(28.0);
+                let bx = x + w - bw - self.s(10.0);
+                fill_rounded(cr, bx, cy + (row_h - bw) / 2.0, bw, bw, bw / 2.0, theme.colors.layer2_base);
+                draw_icon(cr, theme, "close", self.s(14.0), theme.colors.on_layer2, 1.0, bx + bw / 2.0, cy + row_h / 2.0);
+                self.hits.push(Hit {
+                    x: bx,
+                    y: cy,
+                    w: bw,
+                    h: row_h,
+                    action: Action::RemoveIconOverride(title.clone()),
+                });
+                cy += row_h + self.s(4.0);
+            }
+        }
+
+        // --- Añadir un override ---
+        cy = self.draw_text_field(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Título de la ventana (ej. Fortnite)",
+            &self.override_title.clone(),
+            TextField::OverrideTitle,
+        );
+        cy = self.draw_text_field(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Nombre del icono (ej. applications-games)",
+            &self.override_icon.clone(),
+            TextField::OverrideIcon,
+        );
+        // Add button.
+        let add_h = self.s(40.0);
+        let can_add = !self.override_title.trim().is_empty()
+            && !self.override_icon.trim().is_empty();
+        let add_bg = if can_add {
+            theme.colors.primary
+        } else {
+            theme.colors.layer2_disabled
+        };
+        fill_rounded(cr, x, cy, w, add_h, theme.rounding.small as f64, add_bg);
+        draw_text(
+            cr,
+            "Añadir override",
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            if can_add {
+                theme.colors.on_primary
+            } else {
+                theme.colors.on_layer2_disabled
+            },
+            1.0,
+            x + self.s(14.0),
+            cy + self.s(11.0),
+            Some(w - self.s(28.0)),
+            true,
+        );
+        if can_add {
+            self.hits.push(Hit {
+                x,
+                y: cy,
+                w,
+                h: add_h,
+                action: Action::AddIconOverride,
+            });
+        }
+        cy += add_h + self.s(16.0);
+
+        // --- Textos de la barra ---
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Textos de la barra");
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Mostrar la fecha bajo la hora",
+            self.config.modules.bar.clock.show_date,
+            Action::ToggleClockDate,
+        );
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Mostrar el número del espacio",
+            self.config.modules.bar.workspaces.always_show_numbers,
+            Action::ToggleWorkspaceNumbers,
+        );
+
+        cy
+    }
+
+    /// A single-line text field. Clicking it focuses it; keystrokes are
+    /// appended in the `Key` handler.
+    fn draw_text_field(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        placeholder: &str,
+        value: &str,
+        field: TextField,
+    ) -> f64 {
+        let h = self.s(40.0);
+        let focused = self.focused_field == Some(field);
+        let bg = if focused {
+            theme.colors.layer2_hover
+        } else {
+            theme.colors.layer1
+        };
+        fill_rounded(cr, x, y, w, h, theme.rounding.small as f64, bg);
+        if focused {
+            stroke_rounded(
+                cr,
+                x,
+                y,
+                w,
+                h,
+                theme.rounding.small as f64,
+                2.0,
+                theme.colors.primary,
+            );
+        }
+        let text = if value.is_empty() { placeholder } else { value };
+        let alpha = if value.is_empty() { 0.45 } else { 1.0 };
+        draw_text(
+            cr,
+            text,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            alpha,
+            x + self.s(12.0),
+            y + self.s(11.0),
+            Some(w - self.s(24.0)),
+            true,
+        );
+        self.hits.push(Hit {
+            x,
+            y,
+            w,
+            h,
+            action: Action::FocusField(field),
+        });
+        y + h + self.s(8.0)
+    }
+
+    /// A small section heading inside a page.
+    fn draw_section_title(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        title: &str,
+    ) -> f64 {
+        draw_text(
+            cr,
+            title,
+            &theme.fonts.family.title,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Semibold,
+            theme.colors.primary,
+            1.0,
+            x,
+            y,
+            Some(w),
+            true,
+        );
+        y + self.s(28.0)
     }
 
     /// Notificaciones.
@@ -2614,6 +3024,19 @@ impl Settings {
         let x = x + inset;
         let w = (w - inset * 2.0).max(self.s(120.0));
         let v = value.clamp(0.0, 1.0);
+        // Same full-row hover as the toggles: the highlight has to cover the
+        // whole row, not just the label, or the pointer feedback looks broken.
+        if self.hovered.as_ref() == Some(&action) {
+            fill_rounded(
+                cr,
+                x - self.s(8.0),
+                y - self.s(4.0),
+                w + self.s(16.0),
+                self.s(46.0),
+                theme.rounding.small as f64,
+                theme.colors.layer2_hover,
+            );
+        }
         draw_text(
             cr,
             label,

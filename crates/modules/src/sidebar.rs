@@ -16,14 +16,17 @@ pub fn spec() -> maple_core::Spec {
         Layer::Overlay,
         Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
     )
+    // The surface is exactly the panel strip. Making it full-screen to catch
+    // "click outside" was a mistake: the surface swallowed every click on the
+    // desktop and could not be dismissed. Closing on outside click is handled
+    // by the compositor (focus loss), not by a giant input surface.
     .size(Some(460), None)
     .keyboard(KeyboardInteractivity::OnDemand)
     .exclusive_zone(-1)
-    // Leave room for the right-side dock: the sidebar used to cover it, so
-    // clicking the dock icon again could not close the panel.
+    // Leave room for the right-side dock so the dock stays clickable.
     .margin(0, DOCK_RESERVE, 0, 0)
     .tick(std::time::Duration::from_secs(1))
-    .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar.", "theme."])
+    .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar.", "theme.", "hyprland.fullscreen"])
 }
 
 /// Horizontal space reserved for the right-side dock, so the sidebar never
@@ -56,11 +59,21 @@ enum Action {
     ConnectBluetooth(String),
     /// Turn the Wi-Fi radio on or off from the expanded panel's switch.
     SetWifiEnabled(bool),
+    /// Connect to this Wi-Fi network.
+    ConnectWifi(String),
     /// Turn the Bluetooth radio on or off from the expanded panel's switch.
     SetBluetoothEnabled(bool),
     /// Open the settings panel.
     OpenSettings,
     Close,
+}
+
+/// A Wi-Fi network as published by the provider.
+#[derive(Debug, Clone, Default)]
+struct WifiNet {
+    ssid: String,
+    strength: u8,
+    active: bool,
 }
 
 /// A Bluetooth device as published by the provider.
@@ -74,6 +87,9 @@ struct BtDevice {
 
 /// Base index for Bluetooth row hover tracking (above the quick toggles).
 const BT_HIT_BASE: usize = 500;
+
+/// Base index for Wi-Fi row hover tracking.
+const WIFI_HIT_BASE: usize = 700;
 
 /// Sentinel hover index for the header's settings button.
 const SETTINGS_HIT: usize = 900;
@@ -98,6 +114,8 @@ struct SidebarState {
     bluetooth_icon: String,
     /// Devices BlueZ knows about, connected first.
     bluetooth_devices: Vec<BtDevice>,
+    /// Wi-Fi networks from the last scan, strongest first.
+    wifi_networks: Vec<WifiNet>,
     battery_percent: Option<u8>,
     battery_charging: bool,
     dnd: bool,
@@ -114,6 +132,8 @@ pub struct Sidebar {
     notifications: Vec<NotifEntry>,
     /// MACs of the Bluetooth rows drawn this frame, in draw order.
     bt_hits: Vec<String>,
+    /// SSIDs of the Wi-Fi rows drawn this frame, in draw order.
+    wifi_hits: Vec<String>,
     /// Which detail list is expanded under the quick toggles. Android's
     /// quick-settings behaviour: tapping a tile opens its panel instead of
     /// dumping every network and device into the sidebar at once.
@@ -134,6 +154,9 @@ struct NotifEntry {
     summary: String,
     body: String,
     #[serde(default)]
+    /// Kept for deserialisation of the history file; the sidebar shows every
+    /// entry, so it is not read here.
+    #[allow(dead_code)]
     dismissed: bool,
 }
 
@@ -170,6 +193,7 @@ impl Sidebar {
             toggle_rects: Vec::new(),
             anim: 1.0,
             bt_hits: Vec::new(),
+            wifi_hits: Vec::new(),
             expanded: None,
         }
     }
@@ -218,20 +242,23 @@ impl Module for Sidebar {
         let margin = theme.sizes.hyprland_gaps_out as f64;
         let radius = (theme.rounding.screen_rounding as f64 - margin + 5.0).max(0.0);
 
-        // Panel background. `layer0` carries the user's background
-        // transparency, which at 60%+ left the sidebar unreadable over a busy
-        // wallpaper. The panel keeps a legibility floor: it never goes below
-        // `SIDEBAR_MIN_OPACITY`, so the text always has something to sit on.
-        // The floor is a constant, not a hardcoded colour, so the user's tint
-        // and palette still show through.
-        const SIDEBAR_MIN_OPACITY: f32 = 0.82;
-        let bg = theme.colors.layer0;
-        let bg = if bg.a < SIDEBAR_MIN_OPACITY {
-            bg.with_alpha(SIDEBAR_MIN_OPACITY)
-        } else {
-            bg
-        };
-        fill_rounded(cr, margin, margin, w - margin * 2.0, h - margin * 2.0, radius, bg);
+        // Panel background. `layer0` carries the GLOBAL background
+        // transparency; the per-component slider writes
+        // `components.sidebar.transparency`, which nothing read — that is why
+        // moving it changed nothing. `transparency_for` resolves the effective
+        // value (component override when the global switch is off, global
+        // otherwise) and we apply it on top of the base colour.
+        let effective_t = theme.transparency_for("sidebar").clamp(0.0, 1.0);
+        let bg = theme.colors.layer0_base.with_alpha(1.0 - effective_t);
+        fill_rounded(
+            cr,
+            margin,
+            margin,
+            w - margin * 2.0,
+            h - margin * 2.0,
+            radius,
+            bg,
+        );
 
         let pad = 10.0;
         let inner_x = margin + pad;
@@ -440,6 +467,101 @@ impl Module for Sidebar {
             y += head_h + theme.px(6.0);
         }
 
+        // ---- Wi-Fi networks ----
+        // Listed right under the tile, each row with its own connect button.
+        if self.expanded == Some(QuickPanel::Wifi)
+            && self.state.wifi_enabled
+            && !self.state.wifi_networks.is_empty()
+        {
+            let row_h = theme.px(40.0);
+            for net in self.state.wifi_networks.clone() {
+                if y + row_h > h - theme.px(60.0) {
+                    break;
+                }
+                let hovered = self.hovered == Some(WIFI_HIT_BASE + self.wifi_hits.len());
+                let bg = if net.active {
+                    theme.colors.primary_container
+                } else if hovered {
+                    theme.colors.layer2_hover
+                } else {
+                    theme.colors.layer1
+                };
+                fill_rounded(cr, inner_x, y, inner_w, row_h, theme.rounding.small as f64, bg);
+                let fg = if net.active {
+                    theme.colors.on_primary_container
+                } else {
+                    theme.colors.on_layer1
+                };
+                // Signal strength icon.
+                let icon = if net.strength >= 75 {
+                    "wifi"
+                } else if net.strength >= 40 {
+                    "wifi_2_bar"
+                } else {
+                    "wifi_1_bar"
+                };
+                draw_icon(cr, theme, icon, theme.px(16.0), fg, 1.0, inner_x + theme.px(18.0), y + row_h / 2.0);
+                draw_text(
+                    cr,
+                    &net.ssid,
+                    &theme.fonts.family.main,
+                    theme.fonts.size.small as f64,
+                    pango::Weight::Medium,
+                    fg,
+                    1.0,
+                    inner_x + theme.px(34.0),
+                    y + theme.px(10.0),
+                    Some(inner_w - theme.px(110.0)),
+                    true,
+                );
+                // Connect button on the right (or a "connected" label).
+                if net.active {
+                    draw_text(
+                        cr,
+                        "conectado",
+                        &theme.fonts.family.main,
+                        theme.fonts.size.smallest as f64,
+                        pango::Weight::Medium,
+                        fg,
+                        0.8,
+                        inner_x + inner_w - theme.px(78.0),
+                        y + theme.px(13.0),
+                        Some(theme.px(70.0)),
+                        true,
+                    );
+                } else {
+                    let bw = theme.px(64.0);
+                    let bh = theme.px(26.0);
+                    let bx = inner_x + inner_w - bw - theme.px(8.0);
+                    let by = y + (row_h - bh) / 2.0;
+                    fill_rounded(cr, bx, by, bw, bh, bh / 2.0, theme.colors.primary);
+                    draw_text(
+                        cr,
+                        "Conectar",
+                        &theme.fonts.family.main,
+                        theme.fonts.size.smallest as f64,
+                        pango::Weight::Medium,
+                        theme.colors.on_primary,
+                        1.0,
+                        bx + theme.px(8.0),
+                        by + theme.px(5.0),
+                        Some(bw - theme.px(16.0)),
+                        true,
+                    );
+                    self.hits.push(Hit {
+                        x: bx,
+                        y: by,
+                        w: bw,
+                        h: bh,
+                        action: Action::ConnectWifi(net.ssid.clone()),
+                    });
+                }
+                self.wifi_hits.push(net.ssid.clone());
+                y += row_h + theme.px(4.0);
+            }
+            y += theme.px(4.0);
+        }
+
         // ---- Bluetooth devices ----
         // Only when the radio is on: an empty list under a disabled toggle is
         // noise. Each row shows the device name, its MAC and whether it is
@@ -584,12 +706,13 @@ impl Module for Sidebar {
             true,
         );
         // List the most recent notifications from the history file.
-        let visible: Vec<&NotifEntry> = self
-            .notifications
-            .iter()
-            .filter(|n| !n.dismissed)
-            .take(6)
-            .collect();
+        //
+        // `dismissed` only means "the popup was closed", not "the user does not
+        // want to see it again": the sidebar is the HISTORY, so it shows the
+        // latest entries regardless. Filtering on `!dismissed` left the panel
+        // permanently empty because every popup gets dismissed when it times
+        // out.
+        let visible: Vec<&NotifEntry> = self.notifications.iter().rev().take(6).collect();
         if visible.is_empty() {
             draw_text(
                 cr,
@@ -650,6 +773,14 @@ impl Module for Sidebar {
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::Bus(msg) => match msg.topic.as_str() {
+                // A fullscreen game must own the screen: the sidebar closes
+                // itself instead of floating over the game.
+                "hyprland.fullscreen" => {
+                    if msg.payload["active"].as_bool().unwrap_or(false) {
+                        return Flow::Exit;
+                    }
+                    Flow::Idle
+                }
                 "audio.state" => {
                     self.state.volume = msg.payload["volume"].as_f64().unwrap_or(0.0);
                     self.state.muted = msg.payload["muted"].as_bool().unwrap_or(false);
@@ -660,6 +791,28 @@ impl Module for Sidebar {
                     self.state.wifi_enabled = msg.payload["wifi_enabled"].as_bool().unwrap_or(false);
                     self.state.wifi_ssid = msg.payload["ssid"].as_str().map(String::from);
                     self.state.wifi_icon = msg.payload["icon"].as_str().unwrap_or("wifi_find").to_string();
+                    Flow::Redraw
+                }
+                "network.wifi_list" => {
+                    self.state.wifi_networks = msg
+                        .payload
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|n| {
+                                    let ssid = n["ssid"].as_str()?.to_string();
+                                    if ssid.is_empty() {
+                                        return None;
+                                    }
+                                    Some(WifiNet {
+                                        ssid,
+                                        strength: n["strength"].as_u64().unwrap_or(0) as u8,
+                                        active: n["active"].as_bool().unwrap_or(false),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Flow::Redraw
                 }
                 "bluetooth.state" => {
@@ -715,13 +868,31 @@ impl Module for Sidebar {
                                 Some(QuickPanel::Bluetooth)
                             };
                         }
+                        Action::ConnectWifi(ssid) => {
+                            // Never disconnect the network we are already on:
+                            // `nmcli dev wifi connect` on the active SSID drops
+                            // the link.
+                            if !self.state.wifi_networks.iter().any(|n| n.ssid == ssid && n.active) {
+                                let _ = Command::new("nmcli")
+                                    .args(["dev", "wifi", "connect", &ssid])
+                                    .output();
+                            }
+                        }
                         Action::SetWifiEnabled(on) => {
                             self.state.wifi_enabled = on;
                             maple_providers::network::set_wifi_enabled(on);
+                            // Turning the radio off collapses the list: an
+                            // empty panel under a disabled switch is noise.
+                            if !on {
+                                self.expanded = None;
+                            }
                         }
                         Action::SetBluetoothEnabled(on) => {
                             if on != self.state.bluetooth_enabled {
                                 maple_providers::bluetooth::toggle_power();
+                            }
+                            if !on {
+                                self.expanded = None;
                             }
                         }
                         Action::ConnectBluetooth(mac) => {
@@ -813,6 +984,10 @@ impl Module for Sidebar {
                 self.anim = t;
                 Flow::Redraw
             }
+            // Clicking anywhere else takes keyboard focus away: close, like a
+            // popup. This is the safe way to implement "click outside" — a
+            // full-screen input surface swallowed every click on the desktop.
+            ModuleEvent::FocusLost => Flow::Exit,
             ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
             _ => Flow::Idle,
         }

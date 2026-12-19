@@ -62,6 +62,17 @@ fn publish_clients(client: &mut Option<Client>) {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return };
     let Some(arr) = v.as_array() else { return };
 
+    // Which window is focused RIGHT NOW. `fullscreen` must describe the
+    // focused window only: a fullscreen game sitting on another workspace used
+    // to keep the whole shell hidden after switching away from it, because any
+    // fullscreen window anywhere set the flag.
+    let focused_address = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["address"].as_str().map(|s| s.to_string()));
+
     let mut windows = Vec::new();
     let mut fullscreen = false;
     for c in arr {
@@ -70,7 +81,12 @@ fn publish_clients(client: &mut Option<Client>) {
         let title = c["title"].as_str().unwrap_or("").to_string();
         let fs = c["fullscreen"].as_i64().unwrap_or(0) != 0
             || c["fullscreenClient"].as_i64().unwrap_or(0) != 0;
-        if fs {
+        // Only the focused window can hide the shell.
+        let is_focused = focused_address
+            .as_deref()
+            .map(|a| c["address"].as_str() == Some(a))
+            .unwrap_or(false);
+        if fs && is_focused {
             fullscreen = true;
         }
         windows.push(serde_json::json!({
@@ -103,6 +119,21 @@ pub fn run() {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     };
+
+    // Periodic re-publish on its OWN thread. Doing it inside the event loop
+    // meant it only ran when an event arrived, so a quiet desktop (or a
+    // fullscreen game swallowing events) never refreshed the state and the
+    // shell stayed hidden after switching workspaces.
+    {
+        std::thread::spawn(move || {
+            // Its own bus connection: `Client` is not `Clone`.
+            let mut ticker: Option<Client> = Client::connect_default().ok();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                publish_clients(&mut ticker);
+            }
+        });
+    }
 
     loop {
         match UnixStream::connect(&sock) {

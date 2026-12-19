@@ -29,7 +29,7 @@ wayland-client = "0.31"
 calloop = "0.14"
 calloop-wayland-source = "0.4"
 pangocairo = "0.22"
-cairo-rs = "0.22"
+cairo-rs = { version = "0.22", features = ["png"] }
 
 [profile.release]
 lto = "thin"

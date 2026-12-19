@@ -85,6 +85,10 @@ pub struct BarConfig {
     pub status_icons: Vec<StatusIconConfig>,
     /// Draw thin separators between the bar zones.
     pub show_dividers: bool,
+    /// Per-window icon overrides (title first, then class).
+    pub icon_overrides: IconOverrides,
+    /// Use each application's real icon instead of a generic Material Symbol.
+    pub use_real_app_icons: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +205,8 @@ impl Default for BarConfig {
                 StatusIconConfig { id: "bluetooth".into(), enabled: true },
                 StatusIconConfig { id: "battery".into(), enabled: false },
             ],
+            icon_overrides: IconOverrides::default(),
+            use_real_app_icons: true,
         }
     }
 }
@@ -225,6 +231,18 @@ impl Default for DockConfig {
     fn default() -> Self {
         DockConfig { enabled: true, auto_hide: false, icon_size: 48.0, pinned: Vec::new() }
     }
+}
+
+/// Per-window icon overrides. `titles` is checked before `classes` because
+/// every Wine/Proton game reports the same `steam_proton` WM_CLASS, so the
+/// window title is the only unique key for those.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconOverrides {
+    /// `{ "genshin impact": "genshin-impact", ... }` (substring, lowercase).
+    pub titles: std::collections::HashMap<String, String>,
+    /// `{ "vivaldi": "vivaldi", ... }` (substring, lowercase).
+    pub classes: std::collections::HashMap<String, String>,
 }
 
 /// Right-side floating dock: status icons that open the sidebar.

@@ -60,6 +60,7 @@ pub fn spec() -> maple_core::Spec {
         "battery.",
         "weather.",
         "theme.",
+        "tray.",
     ])
 }
 
@@ -76,6 +77,9 @@ struct Workspace {
     /// exactly like end4-pC's `biggestWindowForWorkspace`. This is the icon the
     /// bar shows for an occupied workspace.
     dominant: Option<String>,
+    /// Title of that dominant window. Needed to resolve the real icon for
+    /// Wine/Proton games, which all share the `steam_proton` class.
+    dominant_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +104,18 @@ struct BarState {
     kb_layout: String,
     /// True when a fullscreen window is focused: the bar hides itself.
     fullscreen: bool,
+    /// StatusNotifierItems registered by background apps (Discord, Telegram,
+    /// ZapZap…). The bar had no tray at all, so those apps were unreachable.
+    tray: Vec<TrayItem>,
+}
+
+/// One background app in the tray.
+#[derive(Debug, Clone, Default)]
+struct TrayItem {
+    service: String,
+    path: String,
+    title: String,
+    icon: String,
 }
 
 pub struct Bar {
@@ -114,6 +130,8 @@ pub struct Bar {
     resources_hit: Option<(f64, f64, f64, f64)>,
     /// Rects of the status icons, bottom-up.
     status_hits: Vec<(f64, f64, f64, f64)>,
+    /// Rects of the tray icons: (x, y, w, h, service, path).
+    tray_hits: Vec<(f64, f64, f64, f64, String, String)>,
     /// Animated slot position of the active-workspace indicator. Slides from
     /// the old workspace to the new one instead of jumping.
     indicator_slot: f64,
@@ -132,6 +150,9 @@ const STATUS_HIT_BASE: usize = 10_000;
 
 /// Sentinel hover index for the resource ring.
 const RESOURCES_HIT: usize = 9998;
+
+/// Base index for tray-icon hover tracking.
+const TRAY_HIT_BASE: usize = 20_000;
 
 /// Sentinel hover index for the launcher button (workspaces use 0..n).
 const LAUNCHER_HIT: usize = 9999;
@@ -177,7 +198,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, resources_hover_since: None, resources_opened_by_hover: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, resources_hover_since: None, resources_opened_by_hover: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -204,11 +225,13 @@ impl Module for Bar {
     /// While a fullscreen window is focused the bar is click-through, so the
     /// pointer never gets stuck on the left edge during a game.
     fn input_region(&self, _theme: &Theme, _size: SurfaceSize) -> InputRegion {
-        // Always clickable, including over fullscreen games: the pointer has
-        // to be able to reach the bar. When a fullscreen window is focused we
-        // only release the exclusive zone (see `surface_size`) so the game
-        // still gets the whole screen geometry.
-        InputRegion::Full
+        // Hidden during fullscreen: no input either, so the game gets every
+        // click on the left edge.
+        if self.state.fullscreen {
+            InputRegion::Empty
+        } else {
+            InputRegion::Full
+        }
     }
 
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
@@ -226,6 +249,17 @@ impl Module for Bar {
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        // A fullscreen game owns the screen: paint nothing at all. Releasing
+        // the exclusive zone was not enough — the bar kept drawing itself on
+        // top of the game.
+        if self.state.fullscreen {
+            self.ws_hits.clear();
+            self.status_hits.clear();
+            self.tray_hits.clear();
+            self.launcher_hit = None;
+            self.resources_hit = None;
+            return;
+        }
         // Scope the theme to this component: the per-component scale
         // slider multiplies every `theme.px()` call below.
         let theme = &theme.for_component("bar");
@@ -293,6 +327,7 @@ impl Module for Bar {
                         windows: 0,
                         classes: Vec::new(),
                         dominant: None,
+                        dominant_title: None,
                     })
             })
             .collect();
@@ -302,46 +337,26 @@ impl Module for Bar {
         for (idx, ws) in ws_list.iter().take(shown).enumerate() {
             let active = ws.active || ws.id == self.state.active_workspace;
             let cy = y + ws_button / 2.0;
-            let pill = theme.px(22.0);
 
             // Every workspace is clickable, including empty ones, so the user
             // can switch to a fresh workspace from the bar.
             self.ws_hits.push((0.0, y, w, ws_button, ws.id));
 
             let ws_hovered = self.hovered == Some(idx);
-            if active {
-                // The active pill is drawn once, after the loop, at the
-                // animated slot so it slides between workspaces.
-                if ws_hovered {
-                }
-            } else if ws_hovered {
-                // Hover on an inactive workspace: visible container + ring.
-                fill_rounded(
-                    cr,
-                    cx - pill / 2.0,
-                    cy - pill / 2.0,
-                    pill,
-                    pill,
-                    theme.rounding.full as f64,
-                    theme.colors.layer2_hover,
-                );
-            } else if !ws.classes.is_empty() {
-                // Occupied but inactive: subtle container behind the icon.
-                fill_rounded(
-                    cr,
-                    cx - pill / 2.0,
-                    cy - pill / 2.0,
-                    pill,
-                    pill,
-                    theme.rounding.full as f64,
-                    theme.colors.secondary_container,
-                );
-            }
+            // Backgrounds are painted AFTER the loop as merged runs, so that
+            // two adjacent occupied workspaces read as one continuous shape
+            // instead of two stacked pills with a visible seam.
+            let _ = ws_hovered;
 
             // Content: app icon when the workspace has windows (end4-pC
             // `showWindows`), otherwise the workspace number.
+            // Foreground must contrast with the run painted behind it:
+            // active sits on `primary_container`, occupied on
+            // `secondary_container`, empty on nothing. Using `on_primary` here
+            // (as before) put near-white text on a near-white container, so the
+            // active workspace number was invisible.
             let fg = if active {
-                theme.colors.on_primary
+                theme.colors.on_primary_container
             } else if !ws.classes.is_empty() {
                 theme.colors.on_secondary_container
             } else {
@@ -357,8 +372,22 @@ impl Module for Bar {
                     .as_deref()
                     .or_else(|| ws.classes.last().map(|s| s.as_str()))
                     .unwrap_or("");
-                let icon = class_icon(class);
-                draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
+                // Prefer the app's REAL icon. The Material Symbol mapping is
+                // only a fallback for windows whose .desktop entry cannot be
+                // resolved (every browser used to look identical).
+                let title = ws.dominant_title.as_deref().unwrap_or("");
+                let drawn = maple_core::appicon::draw_app_icon(
+                    cr,
+                    class,
+                    title,
+                    theme.px(16.0),
+                    cx,
+                    cy,
+                );
+                if !drawn {
+                    let icon = class_icon(class);
+                    draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
+                }
             } else {
                 let label = ws.id.to_string();
                 let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
@@ -379,30 +408,107 @@ impl Module for Bar {
             y += ws_button;
         }
 
-        // Sliding active-workspace indicator. end4-pC's `TrailingIndicator`
-        // does not move a fixed pill: it STRETCHES a capsule from the previous
-        // slot to the new one while the animation runs, so the indicator reads
-        // as a single shape travelling between workspaces. `indicator_slot`
-        // animates towards `indicator_target`; the capsule spans both.
+        // ---- Workspace backgrounds, painted as merged runs ----
+        //
+        // The old code painted one pill per slot and then a solid `primary`
+        // capsule on top of the active one. That made the active workspace a
+        // loud block, darkened empty workspaces, and left a visible seam
+        // between two adjacent occupied slots.
+        //
+        // The rule now:
+        //   * empty workspace  -> nothing painted at all
+        //   * occupied         -> a soft `secondary_container` run
+        //   * active           -> a soft `primary_container` run
+        //   * adjacent slots of the same kind merge into ONE rounded run, so
+        //     two occupied workspaces side by side read as a single shape.
         if !ws_list.is_empty() {
             let slot_h = ws_button;
             let pill = theme.px(22.0);
             let margin = (slot_h - pill) / 2.0;
-            let from = self.indicator_slot;
-            let to = self.indicator_target;
-            let lo = from.min(to);
-            let hi = from.max(to);
-            let top = theme.px(16.0) + lo * slot_h + margin;
-            let len = (hi - lo) * slot_h + pill;
-            fill_rounded(
-                cr,
-                cx - pill / 2.0,
-                top,
-                pill,
-                len,
-                pill / 2.0,
-                theme.colors.primary,
-            );
+            let base_y = theme.px(16.0);
+
+            // Classify each visible slot: 0 = empty, 1 = occupied.
+            //
+            // The active workspace is NOT a separate kind. Treating it as one
+            // split a merged run in two the moment the user moved into it
+            // ("al moverme al espacio fusionado se desfusiona"). The active
+            // slot is instead highlighted by tinting its own segment inside the
+            // run, so the group keeps its single continuous shape.
+            let kinds: Vec<u8> = ws_list
+                .iter()
+                .take(shown)
+                .map(|ws| if ws.classes.is_empty() { 0 } else { 1 })
+                .collect();
+
+            // Walk the slots and emit one run per contiguous group of occupied
+            // slots, then overlay the active segment on top of that run.
+            let mut i = 0usize;
+            while i < kinds.len() {
+                if kinds[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < kinds.len() && kinds[i] == 1 {
+                    i += 1;
+                }
+                let end = i; // exclusive
+                let top = base_y + start as f64 * slot_h + margin;
+                let len = (end - start) as f64 * slot_h - (slot_h - pill);
+                fill_rounded(
+                    cr,
+                    cx - pill / 2.0,
+                    top,
+                    pill,
+                    len,
+                    pill / 2.0,
+                    theme.colors.secondary_container,
+                );
+
+                // Active segment: a softer tint drawn INSIDE the run, inset so
+                // the run's silhouette is untouched.
+                let active_idx = ws_list
+                    .iter()
+                    .take(shown)
+                    .position(|ws| ws.active || ws.id == self.state.active_workspace);
+                if let Some(a) = active_idx {
+                    if a >= start && a < end {
+                        let inset = theme.px(2.0);
+                        let a_top = base_y + a as f64 * slot_h + margin + inset;
+                        let a_len = pill - inset * 2.0;
+                        fill_rounded(
+                            cr,
+                            cx - pill / 2.0 + inset,
+                            a_top,
+                            pill - inset * 2.0,
+                            a_len,
+                            (pill - inset * 2.0) / 2.0,
+                            theme.colors.primary_container,
+                        );
+                    }
+                }
+            }
+
+            // The active workspace may be EMPTY: it still needs its own marker,
+            // otherwise there is no feedback about where the user is.
+            let active_idx = ws_list
+                .iter()
+                .take(shown)
+                .position(|ws| ws.active || ws.id == self.state.active_workspace);
+            if let Some(a) = active_idx {
+                if kinds.get(a).copied().unwrap_or(0) == 0 {
+                    let top = base_y + a as f64 * slot_h + margin;
+                    fill_rounded(
+                        cr,
+                        cx - pill / 2.0,
+                        top,
+                        pill,
+                        pill,
+                        pill / 2.0,
+                        theme.colors.primary_container,
+                    );
+                }
+            }
         }
 
         // Block indicator (1-5 / 6-10 / …) so the user knows the bar is
@@ -603,10 +709,7 @@ impl Module for Bar {
         // Build the list of status icons that are enabled, then lay them out
         // bottom-up so the power button always sits at the very bottom.
         let mut status_icons: Vec<(&str, String, maple_theme::Rgba)> = Vec::new();
-        if self.status_enabled("audio") {
-            let icon = if self.state.muted { "volume_off" } else { "volume_up" };
-            status_icons.push((icon, String::new(), icon_color));
-        }
+        // Volume moved to the right-side dock.
         if self.status_enabled("microphone") && self.state.mic_muted {
             status_icons.push(("mic_off", String::new(), icon_color));
         }
@@ -626,19 +729,62 @@ impl Module for Bar {
             }
         }
 
-        // Power button sits ABOVE the launcher: the launcher owns the very
-        // bottom-left corner, so the power button starts one slot higher.
+        // The power button moved to the right-side dock: the left bar keeps
+        // only the launcher at the bottom.
         let mut by = h - theme.px(16.0);
         by -= theme.px(22.0);
         by -= theme.px(34.0);
-        draw_icon(cr, theme, "power_settings_new", theme.px(18.0), theme.colors.on_layer0, 1.0, cx, by + 11.0);
-        by -= theme.px(8.0);
 
-        // Divider above the power button.
+        // Divider above the status icons.
         if self.config.show_dividers {
             let dw = theme.px(20.0);
             fill_rounded(cr, cx - dw / 2.0, by, dw, theme.px(1.5), theme.px(0.75), divider_color);
             by -= theme.px(10.0);
+        }
+
+        // ---- Tray: background apps (Discord, Telegram, ZapZap…) ----
+        // Painted above the status icons, bottom-up, each with its real icon
+        // when the item exposes one and a Material Symbol fallback otherwise.
+        self.tray_hits.clear();
+        for (i, item) in self.state.tray.iter().rev().enumerate() {
+            by -= theme.px(24.0);
+            let hit = (0.0, by, w, theme.px(24.0));
+            self.tray_hits.push((hit.0, hit.1, hit.2, hit.3, item.service.clone(), item.path.clone()));
+            let hovered = self.hovered == Some(TRAY_HIT_BASE + i);
+            if hovered {
+                let r = theme.px(11.0);
+                fill_rounded(
+                    cr,
+                    cx - r,
+                    by + theme.px(12.0) - r,
+                    r * 2.0,
+                    r * 2.0,
+                    r,
+                    theme.colors.layer2_hover,
+                );
+            }
+            // The SNI icon field is either a themed icon name or a file path.
+            let drawn = !item.icon.is_empty()
+                && maple_core::appicon::draw_app_icon(
+                    cr,
+                    &item.icon,
+                    &item.title,
+                    theme.px(16.0),
+                    cx,
+                    by + theme.px(12.0),
+                );
+            if !drawn {
+                draw_icon(
+                    cr,
+                    theme,
+                    "notifications",
+                    theme.px(16.0),
+                    icon_color,
+                    0.9,
+                    cx,
+                    by + theme.px(12.0),
+                );
+            }
         }
 
         // Status icons stacked bottom-up, each with a hover highlight.
@@ -741,6 +887,7 @@ impl Module for Bar {
                                 let prev = self.state.workspaces.iter().find(|w| w.id == id);
                                 let classes = prev.map(|w| w.classes.clone()).unwrap_or_default();
                                 let dominant = prev.and_then(|w| w.dominant.clone());
+                                let dominant_title = prev.and_then(|w| w.dominant_title.clone());
                                 Workspace {
                                     id,
                                     name: v["name"].as_str().unwrap_or("").to_string(),
@@ -748,6 +895,7 @@ impl Module for Bar {
                                     windows: classes.len() as u8,
                                     classes,
                                     dominant,
+                                    dominant_title,
                                 }
                             })
                             .collect();
@@ -829,6 +977,7 @@ impl Module for Bar {
                         struct WsInfo {
                             classes: Vec<String>,
                             dominant: Option<String>,
+                            dominant_title: Option<String>,
                             best_area: i64,
                             best_focus: i64,
                         }
@@ -849,9 +998,11 @@ impl Module for Bar {
                             let area = c["width"].as_i64().unwrap_or(0)
                                 * c["height"].as_i64().unwrap_or(0);
                             let focus = c["focus"].as_i64().unwrap_or(i64::MAX);
+                            let title = c["title"].as_str().unwrap_or("").to_string();
                             let entry = by_ws.entry(ws).or_insert_with(|| WsInfo {
                                 classes: Vec::new(),
                                 dominant: None,
+                                dominant_title: None,
                                 best_area: -1,
                                 best_focus: i64::MAX,
                             });
@@ -862,6 +1013,7 @@ impl Module for Bar {
                                 entry.best_area = area;
                                 entry.best_focus = focus;
                                 entry.dominant = Some(class);
+                                entry.dominant_title = Some(title);
                             }
                         }
                         for ws in self.state.workspaces.iter_mut() {
@@ -869,15 +1021,33 @@ impl Module for Bar {
                                 Some(info) => {
                                     ws.classes = info.classes.clone();
                                     ws.dominant = info.dominant.clone();
+                                    ws.dominant_title = info.dominant_title.clone();
                                 }
                                 None => {
                                     ws.classes.clear();
                                     ws.dominant = None;
+                                    ws.dominant_title = None;
                                 }
                             }
                             ws.windows = ws.classes.len() as u8;
                         }
                     }
+                    Flow::Redraw
+                }
+                "tray.state" => {
+                    self.state.tray = msg.payload["items"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|i| TrayItem {
+                                    service: i["service"].as_str().unwrap_or("").to_string(),
+                                    path: i["path"].as_str().unwrap_or("").to_string(),
+                                    title: i["title"].as_str().unwrap_or("").to_string(),
+                                    icon: i["icon"].as_str().unwrap_or("").to_string(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Flow::Redraw
                 }
                 "hyprland.fullscreen" => {
@@ -893,6 +1063,18 @@ impl Module for Bar {
                 _ => Flow::Idle,
             },
             ModuleEvent::PointerPress(1, x, y) => {
+                // Tray icon: activate the background app (StatusNotifierItem
+                // `Activate`), which is how Discord/Telegram/ZapZap raise their
+                // window from the tray.
+                if let Some((_, _, _, _, service, path)) = self
+                    .tray_hits
+                    .iter()
+                    .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
+                    .cloned()
+                {
+                    activate_tray_item(&service, &path);
+                    return Flow::Redraw;
+                }
                 // Resource ring: open the detailed panel next to the bar.
                 if let Some((hx, hy, hw, hh)) = self.resources_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
@@ -935,6 +1117,16 @@ impl Module for Bar {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
                         if self.hovered != Some(LAUNCHER_HIT) {
                             self.hovered = Some(LAUNCHER_HIT);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
+                for (i, (hx, hy, hw, hh, _, _)) in self.tray_hits.iter().enumerate() {
+                    if x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh {
+                        let idx = TRAY_HIT_BASE + i;
+                        if self.hovered != Some(idx) {
+                            self.hovered = Some(idx);
                             return Flow::Redraw;
                         }
                         return Flow::Idle;
@@ -1007,6 +1199,43 @@ fn toggle_module(name: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+/// Ask a StatusNotifierItem to activate itself over D-Bus.
+///
+/// `service` is the bus name and `path` the object path the item registered
+/// with. `Activate` is the standard way to raise the app's window from the
+/// tray; failures are silent because a dead item is not worth a crash.
+fn activate_tray_item(service: &str, path: &str) {
+    // `Activate` raises the app's window. Some items only implement
+    // `SecondaryActivate` or expose a menu, so fall back through them instead
+    // of doing nothing when the first call is unimplemented.
+    for method in [
+        "org.kde.StatusNotifierItem.Activate",
+        "org.kde.StatusNotifierItem.SecondaryActivate",
+    ] {
+        let ok = std::process::Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                service,
+                "--object-path",
+                path,
+                "--method",
+                method,
+                "0",
+                "0",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return;
+        }
+    }
 }
 
 /// Toggle maple-launcher through its Unix socket, falling back to spawning it.
