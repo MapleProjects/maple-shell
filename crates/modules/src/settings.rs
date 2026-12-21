@@ -63,15 +63,17 @@ enum Page {
     // --- Avanzado ---
     Hyprland,
     About,
-    // --- Conexiones y Actualizaciones (nivel superior, como Android) ---
-    Connections,
+    // --- Conexiones (subcategorías, como Android) ---
+    Wifi,
+    Bluetooth,
+    Network,
     ShellUpdates,
     SystemUpdates,
 }
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 15] = [
+    const ALL: [Page; 17] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
@@ -84,7 +86,9 @@ impl Page {
         Page::Power,
         Page::Hyprland,
         Page::About,
-        Page::Connections,
+        Page::Wifi,
+        Page::Bluetooth,
+        Page::Network,
         Page::ShellUpdates,
         Page::SystemUpdates,
     ];
@@ -102,7 +106,9 @@ impl Page {
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
             Page::Hyprland => "Hyprland",
-            Page::Connections => "Conexiones",
+            Page::Wifi => "WiFi",
+            Page::Bluetooth => "Bluetooth",
+            Page::Network => "Red",
             Page::ShellUpdates => "Actualizaciones de la shell",
             Page::SystemUpdates => "Actualizaciones del sistema",
             Page::About => "Acerca de",
@@ -122,7 +128,9 @@ impl Page {
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
             Page::Hyprland => "select_window_2",
-            Page::Connections => "wifi",
+            Page::Wifi => "wifi",
+            Page::Bluetooth => "bluetooth",
+            Page::Network => "lan",
             Page::ShellUpdates => "system_update",
             Page::SystemUpdates => "package",
             Page::About => "info",
@@ -142,7 +150,9 @@ impl Page {
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
             Page::Hyprland => "Compositor: monitores, recarga y versión",
-            Page::Connections => "WiFi · Bluetooth · Punto de acceso",
+            Page::Wifi => "Redes inalámbricas y punto de acceso",
+            Page::Bluetooth => "Dispositivos emparejados y conexión",
+            Page::Network => "Interfaces, conexiones activas y estado",
             Page::ShellUpdates => "Barra, paneles y módulos de maple-shell",
             Page::SystemUpdates => "Paquetes de pacman y AUR",
             Page::About => "Versión, arquitectura y estado",
@@ -159,7 +169,7 @@ impl Page {
             Page::Display => Category::Display,
             Page::Notifications | Page::Power => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
-            Page::Connections => Category::Connections,
+            Page::Wifi | Page::Bluetooth | Page::Network => Category::Connections,
             Page::ShellUpdates | Page::SystemUpdates => Category::Updates,
         }
     }
@@ -217,6 +227,45 @@ impl Category {
     /// Pages that belong to this category, in order.
     fn pages(self) -> Vec<Page> {
         Page::ALL.iter().copied().filter(|p| p.category() == self).collect()
+    }
+
+    /// The category's pages grouped into SUBCATEGORIES (sections), like
+    /// Android Settings: inside "Conexiones" you find "WiFi", "Bluetooth" and
+    /// "Red" as separate entries instead of one page with everything stacked.
+    ///
+    /// A section with a single page is still a section: the heading gives the
+    /// rail a rhythm and keeps every category looking the same.
+    fn sections(self) -> Vec<(&'static str, Vec<Page>)> {
+        match self {
+            Category::Connections => vec![
+                ("WiFi", vec![Page::Wifi]),
+                ("Bluetooth", vec![Page::Bluetooth]),
+                ("Red", vec![Page::Network]),
+            ],
+            Category::Appearance => vec![
+                ("Tema", vec![Page::Personalization, Page::Accents]),
+                ("Movimiento", vec![Page::Animations]),
+                ("Escritorio", vec![Page::Wallpaper]),
+            ],
+            Category::Interface => vec![
+                ("Barra", vec![Page::Bar]),
+                ("Paneles", vec![Page::Panels]),
+                ("Iconos y textos", vec![Page::IconsAndText]),
+            ],
+            Category::Display => vec![("Monitores", vec![Page::Display])],
+            Category::System => vec![
+                ("Notificaciones", vec![Page::Notifications]),
+                ("Energía", vec![Page::Power]),
+            ],
+            Category::Advanced => vec![
+                ("Compositor", vec![Page::Hyprland]),
+                ("Sistema", vec![Page::About]),
+            ],
+            Category::Updates => vec![
+                ("Shell", vec![Page::ShellUpdates]),
+                ("Paquetes", vec![Page::SystemUpdates]),
+            ],
+        }
     }
 
     fn description(self) -> &'static str {
@@ -1070,91 +1119,123 @@ impl Module for Settings {
                 );
                 nav_y += self.s(18.0);
 
-                let n = category.pages().len().max(1);
+                // Subcategories: the category's pages grouped into sections,
+                // like Android Settings. Inside "Conexiones" you find "WiFi",
+                // "Bluetooth" and "Red" as separate entries instead of one page
+                // with everything stacked.
+                let sections = category.sections();
+                let total_rows: usize = sections.iter().map(|(_, pages)| pages.len()).sum();
+                let section_count = sections.len();
                 let avail = panel_h - self.s(64.0) - back_h - self.s(30.0);
-                let row_h = ((avail - self.s(4.0) * (n as f64 - 1.0)) / n as f64)
-                    .clamp(self.s(44.0), self.s(72.0));
-                for page in category.pages() {
-                    let selected = page == self.page;
-                    let action = Action::SelectPage(page);
-                    let hover = self.hover_for(&action);
-                    let press = self.press_for(&action);
+                // Each section heading takes a fixed slice; the rest is shared
+                // between the page rows.
+                let heading_h = self.s(22.0);
+                let rows_avail = (avail - heading_h * section_count as f64).max(self.s(40.0));
+                let row_h = ((rows_avail - self.s(4.0) * (total_rows as f64 - 1.0))
+                    / total_rows.max(1) as f64)
+                    .clamp(self.s(40.0), self.s(64.0));
 
-                    let pill = self.s(32.0);
-                    let px_icon = nav_x + self.s(8.0);
-                    let py_icon = nav_y + (row_h - pill) / 2.0;
-                    let pill_fill = if selected {
-                        theme.colors.secondary_container
-                    } else {
-                        self.state_layer(theme, hover)
-                    };
-                    if selected || hover > 0.002 {
-                        fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
-                    }
-                    if press > 0.002 {
-                        fill_rounded(
-                            cr,
-                            px_icon,
-                            py_icon,
-                            pill,
-                            pill,
-                            pill / 2.0,
-                            theme.colors.primary.with_alpha((0.18 * press) as f32),
-                        );
-                    }
-
-                    let icon_color = if selected {
-                        theme.colors.on_secondary_container
-                    } else {
-                        theme.colors.on_layer1
-                    };
-                    draw_icon(
-                        cr,
-                        theme,
-                        page.icon(),
-                        self.s(18.0),
-                        icon_color,
-                        if selected { 1.0 } else { 0.92 + 0.08 * hover },
-                        px_icon + pill / 2.0,
-                        py_icon + pill / 2.0,
-                    );
-
-                    let text_x = px_icon + pill + self.s(12.0);
+                for (section_title, pages) in sections {
+                    // Section heading: small, uppercase, muted — the same
+                    // treatment Android gives a settings group.
                     draw_text(
                         cr,
-                        page.label(),
-                        &theme.fonts.family.main,
-                        self.fs(theme.fonts.size.small),
-                        if selected { pango::Weight::Semibold } else { pango::Weight::Normal },
-                        theme.colors.on_layer1,
-                        1.0,
-                        text_x,
-                        nav_y + self.s(7.0),
-                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
-                        true,
-                    );
-                    draw_text(
-                        cr,
-                        page.description(),
+                        &section_title.to_uppercase(),
                         &theme.fonts.family.main,
                         self.fs(theme.fonts.size.smallest),
-                        pango::Weight::Normal,
+                        pango::Weight::Bold,
                         theme.colors.on_layer1,
-                        0.5,
-                        text_x,
-                        nav_y + self.s(25.0),
-                        Some(nav_w - (text_x - nav_x) - self.s(8.0)),
+                        0.45,
+                        nav_x + self.s(6.0),
+                        nav_y,
+                        Some(nav_w - self.s(12.0)),
                         true,
                     );
+                    nav_y += heading_h;
 
-                    self.hits.push(Hit {
-                        x: nav_x,
-                        y: nav_y,
-                        w: nav_w,
-                        h: row_h,
-                        action: Action::SelectPage(page),
-                    });
-                    nav_y += row_h + self.s(4.0);
+                    for page in pages {
+                        let selected = page == self.page;
+                        let action = Action::SelectPage(page);
+                        let hover = self.hover_for(&action);
+                        let press = self.press_for(&action);
+
+                        let pill = self.s(32.0);
+                        let px_icon = nav_x + self.s(8.0);
+                        let py_icon = nav_y + (row_h - pill) / 2.0;
+                        let pill_fill = if selected {
+                            theme.colors.secondary_container
+                        } else {
+                            self.state_layer(theme, hover)
+                        };
+                        if selected || hover > 0.002 {
+                            fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+                        }
+                        if press > 0.002 {
+                            fill_rounded(
+                                cr,
+                                px_icon,
+                                py_icon,
+                                pill,
+                                pill,
+                                pill / 2.0,
+                                theme.colors.primary.with_alpha((0.18 * press) as f32),
+                            );
+                        }
+
+                        let icon_color = if selected {
+                            theme.colors.on_secondary_container
+                        } else {
+                            theme.colors.on_layer1
+                        };
+                        draw_icon(
+                            cr,
+                            theme,
+                            page.icon(),
+                            self.s(18.0),
+                            icon_color,
+                            if selected { 1.0 } else { 0.92 + 0.08 * hover },
+                            px_icon + pill / 2.0,
+                            py_icon + pill / 2.0,
+                        );
+
+                        let text_x = px_icon + pill + self.s(12.0);
+                        draw_text(
+                            cr,
+                            page.label(),
+                            &theme.fonts.family.main,
+                            self.fs(theme.fonts.size.small),
+                            if selected { pango::Weight::Semibold } else { pango::Weight::Normal },
+                            theme.colors.on_layer1,
+                            1.0,
+                            text_x,
+                            nav_y + self.s(7.0),
+                            Some(nav_w - (text_x - nav_x) - self.s(8.0)),
+                            true,
+                        );
+                        draw_text(
+                            cr,
+                            page.description(),
+                            &theme.fonts.family.main,
+                            self.fs(theme.fonts.size.smallest),
+                            pango::Weight::Normal,
+                            theme.colors.on_layer1,
+                            0.5,
+                            text_x,
+                            nav_y + self.s(25.0),
+                            Some(nav_w - (text_x - nav_x) - self.s(8.0)),
+                            true,
+                        );
+
+                        self.hits.push(Hit {
+                            x: nav_x,
+                            y: nav_y,
+                            w: nav_w,
+                            h: row_h,
+                            action: Action::SelectPage(page),
+                        });
+                        nav_y += row_h + self.s(4.0);
+                    }
+                    nav_y += self.s(6.0);
                 }
             }
         }
@@ -1304,7 +1385,9 @@ impl Module for Settings {
             Page::Display => cy = self.draw_display(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
-            Page::Connections => cy = self.draw_network(cr, theme, cx, cy, cw),
+            Page::Wifi => cy = self.draw_wifi(cr, theme, cx, cy, cw),
+            Page::Bluetooth => cy = self.draw_bluetooth(cr, theme, cx, cy, cw),
+            Page::Network => cy = self.draw_network(cr, theme, cx, cy, cw),
             Page::Hyprland => cy = self.draw_hyprland(cr, theme, cx, cy, cw),
             Page::ShellUpdates => cy = self.draw_shell_updates(cr, theme, cx, cy, cw),
             Page::SystemUpdates => cy = self.draw_system_updates(cr, theme, cx, cy, cw),
@@ -1902,6 +1985,8 @@ impl Settings {
         }
         let mut cy = y;
 
+        // Subcategoría: transparencia.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Transparencia");
         // GLOBAL: un solo interruptor decide si la transparencia es común a
         // toda la shell o se ajusta componente a componente.
         cy = self.draw_toggle(
@@ -1950,6 +2035,8 @@ impl Settings {
         }
         cy += self.s(10.0);
 
+        // Subcategoría: colores.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Colores");
         // Color swatches.
         let swatches: [(&str, &str); 6] = [
             ("primary", "Primary"),
@@ -2209,6 +2296,8 @@ impl Settings {
     fn draw_panels(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
 
+        // Subcategoría: transparencia común.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Transparencia");
         cy = self.draw_toggle(
             cr, theme, x, cy, w,
             "Transparencia global para todos los paneles",
@@ -2216,6 +2305,8 @@ impl Settings {
             Action::ToggleTransparencyGlobal,
         );
 
+        // Subcategoría: escala por componente.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Escala por componente");
         // One block per component with its own scale slider.
         for name in ["sidebar", "dock", "notifications", "osd", "media", "overview"] {
             let ov = self
@@ -2577,6 +2668,8 @@ impl Settings {
         let mut cy = y;
         let n = self.config.modules.notifications.clone();
 
+        // Subcategoría: comportamiento general.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "General");
         cy = self.draw_toggle(cr, theme, x, cy, w, "Notificaciones activadas", n.enabled, Action::ToggleNotifications);
         cy = self.draw_toggle(cr, theme, x, cy, w, "No molestar", n.do_not_disturb, Action::ToggleDnd);
 
@@ -2584,6 +2677,8 @@ impl Settings {
         let pos_label = format!("Posición: {}", n.position);
         cy = self.draw_toggle(cr, theme, x, cy, w, &pos_label, true, Action::CycleNotifPosition);
 
+        // Subcategoría: tiempos.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Tiempos");
         // Timeouts.
         cy = self.draw_slider(
             cr, theme, x, cy, w,
@@ -2610,6 +2705,8 @@ impl Settings {
             Action::SliderNotifMaxVisible,
         );
 
+        // Subcategoría: comportamiento.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Comportamiento");
         // Behaviour toggles.
         cy = self.draw_toggle(cr, theme, x, cy, w, "Agrupar por aplicación", n.group_by_app, Action::ToggleNotifGroup);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Mostrar icono de la app", n.show_app_icon, Action::ToggleNotifIcon);
@@ -2648,21 +2745,15 @@ impl Settings {
         yy + self.s(16.0)
     }
 
-    /// Red.
-    fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+    /// WiFi: the radio, the hotspot and the available networks.
+    fn draw_wifi(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-
-        // One cached snapshot for the whole page.
-        //
-        // This used to fork `nmcli` four times and `bluetoothctl` three times
-        // ON EVERY FRAME. With the panel animating at 60 fps that is ~420
-        // process spawns per second, and it is exactly why hovering down the
-        // Wi-Fi list stuttered: every hover frame paid for seven forks before
-        // painting a single pixel. `netstate` re-reads at most every 1.5 s and
-        // is invalidated when the user changes something from here.
+        // One cached snapshot for the whole page. This used to fork `nmcli`
+        // four times and `bluetoothctl` three times ON EVERY FRAME; `netstate`
+        // re-reads at most every 1.5 s and is invalidated when the user changes
+        // something from here.
         let net = super::netstate::state();
 
-        // --- WiFi ---
         cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", net.wifi_on, Action::ToggleWifi);
 
         self.hotspot_active = net.hotspot_on;
@@ -2686,9 +2777,14 @@ impl Settings {
                 );
             }
         }
+        cy
+    }
 
-        // --- Bluetooth ---
-        cy += self.s(12.0);
+    /// Bluetooth: the radio and the paired devices.
+    fn draw_bluetooth(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        let net = super::netstate::state();
+
         cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", net.bt_on, Action::ToggleBluetooth);
 
         if net.bt_on {
@@ -2706,14 +2802,20 @@ impl Settings {
                 );
             }
         }
+        cy
+    }
 
-        // Active connections summary.
-        if !net.active_connections.is_empty() {
-            cy += self.s(10.0);
-            cy = self.section_label(cr, theme, x, cy, w, "Conexiones activas");
-            for text in &net.active_connections {
-                cy = self.draw_info(cr, theme, x, cy, w, text);
-            }
+    /// Red: the active connections summary.
+    fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        let net = super::netstate::state();
+
+        cy = self.section_label(cr, theme, x, cy, w, "Conexiones activas");
+        if net.active_connections.is_empty() {
+            cy = self.draw_info(cr, theme, x, cy, w, "Sin conexiones activas");
+        }
+        for text in &net.active_connections {
+            cy = self.draw_info(cr, theme, x, cy, w, text);
         }
         cy
     }
@@ -2835,12 +2937,20 @@ impl Settings {
     /// Actualizaciones.
     fn draw_bar(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
+        // Subcategoría: apariencia de la barra.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Apariencia");
         cy = self.draw_toggle(cr, theme, x, cy, w, "Fondo de la barra", self.config.modules.bar.show_background, Action::ToggleBarBackground);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Divisores entre zonas", self.config.modules.bar.show_dividers, Action::ToggleDividers);
+
+        // Subcategoría: contenido.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Contenido");
         cy = self.draw_toggle(cr, theme, x, cy, w, "Workspaces", self.config.modules.bar.workspaces.shown > 0, Action::ToggleWorkspaces);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Recursos: CPU", self.config.modules.bar.resources.always_show_cpu, Action::ToggleResourcesCpu);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Recursos: RAM", self.config.modules.bar.resources.always_show_ram, Action::ToggleResourcesRam);
         cy = self.draw_toggle(cr, theme, x, cy, w, "Fecha en el reloj", self.config.modules.bar.clock.show_date, Action::ToggleClockDate);
+
+        // Subcategoría: iconos de estado.
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Iconos de estado");
         for id in ["audio", "microphone", "network", "bluetooth", "battery", "kbLayout"] {
             let enabled = self
                 .config
