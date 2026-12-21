@@ -10,6 +10,7 @@ pub mod polkit;
 pub mod resources;
 pub mod corners;
 pub mod background;
+pub mod display;
 pub mod dock;
 pub mod lock;
 pub mod media;

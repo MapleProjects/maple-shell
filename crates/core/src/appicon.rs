@@ -5,18 +5,20 @@
 //! generic controller. This module resolves the actual icon file the desktop
 //! entry ships and paints it.
 //!
-//! Resolution order:
-//!   1. A user override by window TITLE (regex-free substring match). This is
-//!      what makes Wine/Proton games work: every Proton game reports the same
+//! Resolution order (mirrors end4-pC's `Icons.iconForWindow`):
+//!   1. A user override by window TITLE (substring match). This is what makes
+//!      Wine/Proton games work: every Proton game reports the same
 //!      `steam_proton` WM_CLASS, so the class is useless and the title is the
 //!      only unique key.
 //!   2. A user override by window class.
-//!   3. The `.desktop` entry whose `StartupWMClass` matches the class, or whose
-//!      file name matches it.
-//!   4. The icon name derived from the class itself.
+//!   3. The `.desktop` entry whose `StartupWMClass` matches the class.
+//!   4. The `.desktop` entry whose file name matches the class.
+//!   5. The `.desktop` entry whose `Exec` basename matches the class.
+//!   6. The `.desktop` entry whose `Name` shares tokens with the class.
+//!   7. The icon name derived from the class itself.
 //!
-//! Icons are looked up in the standard hicolor/pixmaps theme directories and
-//! cached by path, because the bar repaints at 60 fps.
+//! Everything is cached: the bar repaints at 60 fps and used to re-read every
+//! `.desktop` file and walk the whole icon theme tree on every frame.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,7 +76,7 @@ fn icon_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Preferred icon sizes, largest first: the bar draws at ~15-20px but a
+/// Preferred icon sizes, largest first: the bar draws at ~16-22px but a
 /// downscaled 256px source looks far better than an upscaled 22px one.
 /// Size directory names. Two conventions coexist: hicolor uses `256x256`,
 /// Breeze uses a bare `256`. Both are tried, largest first.
@@ -83,16 +85,40 @@ const SIZES: [&str; 20] = [
     "scalable", "32x32", "32", "24x24", "24", "22x22", "22", "16x16", "16", "symbolic",
 ];
 
+/// Theme directories in preference order. `hicolor` is the freedesktop
+/// fallback theme and the one every app installs into, so it must win over
+/// whatever else happens to be in the directory (readdir order is arbitrary).
+const THEME_PREFERENCE: [&str; 4] = ["hicolor", "breeze", "breeze-dark", "Adwaita"];
+
 /// Find the file for an icon name (`vivaldi`, `steam_icon_1234`, …).
-fn find_icon_file(name: &str) -> Option<PathBuf> {
+///
+/// Cached: the walk below touches every theme × size × category directory, and
+/// the bar asks for the same handful of names on every frame.
+pub fn find_icon_file(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
+    static FOUND: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let map = FOUND.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(name) {
+            return hit.clone();
+        }
+    }
+    let resolved = find_icon_file_uncached(name);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(name.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn find_icon_file_uncached(name: &str) -> Option<PathBuf> {
     // An absolute path in the .desktop `Icon=` field is used verbatim.
     let direct = Path::new(name);
     if direct.is_absolute() && direct.exists() {
         return Some(direct.to_path_buf());
     }
+    // Some entries ship a relative path or a name with an extension already.
     for root in icon_roots() {
         // Flat directories (pixmaps) first: no size subdirs there.
         for ext in ["png", "svg", "xpm"] {
@@ -101,19 +127,35 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
                 return Some(flat);
             }
         }
+        if root.ends_with("pixmaps") {
+            continue;
+        }
         // Themed layout: <root>/<theme>/<size>/<category>/<name>.<ext>
         let Ok(themes) = std::fs::read_dir(&root) else { continue };
-        for theme in themes.flatten() {
-            let theme_path = theme.path();
-            if !theme_path.is_dir() {
-                continue;
-            }
+        let mut theme_dirs: Vec<PathBuf> = themes
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        // Sort by preference, then alphabetically for determinism.
+        theme_dirs.sort_by_key(|p| {
+            let stem = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let rank = THEME_PREFERENCE
+                .iter()
+                .position(|t| *t == stem)
+                .unwrap_or(THEME_PREFERENCE.len());
+            (rank, stem.to_string())
+        });
+        for theme_path in theme_dirs {
             for size in SIZES {
                 // `status` holds tray icons (Telegram, Discord…), `apps` the
                 // application icons, `categories` the generic fallbacks.
                 for category in ["apps", "applications", "pixmaps", "status", "categories"] {
                     for ext in ["png", "svg", "xpm"] {
-                        let candidate = theme_path.join(size).join(category).join(format!("{name}.{ext}"));
+                        let candidate = theme_path
+                            .join(size)
+                            .join(category)
+                            .join(format!("{name}.{ext}"));
                         if candidate.exists() {
                             return Some(candidate);
                         }
@@ -125,75 +167,119 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Read `Icon=` and `StartupWMClass=` from a `.desktop` file.
-fn desktop_icon_for_class(class: &str) -> Option<String> {
-    let dirs = [
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/applications")),
-        Some(PathBuf::from("/usr/share/applications")),
-        Some(PathBuf::from("/usr/local/share/applications")),
-    ];
-    let needle = class.to_lowercase();
-    for dir in dirs.into_iter().flatten() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let mut icon = None;
-            let mut wm_class = None;
-            for line in text.lines() {
-                if let Some(v) = line.strip_prefix("Icon=") {
-                    icon = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
-                    wm_class = Some(v.trim().to_lowercase());
+/// One parsed `.desktop` entry. Only the `[Desktop Entry]` group is read:
+/// the `[Desktop Action …]` groups below it carry their own `Icon=` (Telegram
+/// declares `Icon=application-exit` for its "Quit" action), and reading those
+/// made the app resolve to the wrong icon.
+#[derive(Debug, Clone)]
+struct DesktopEntry {
+    stem: String,
+    name: String,
+    icon: String,
+    wm_class: Option<String>,
+    exec: Option<String>,
+}
+
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    }
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs
+}
+
+/// Parse every `.desktop` file once and keep the result for the process
+/// lifetime. The bar asks for an icon on every frame; re-reading ~200 files
+/// each time was the single most expensive thing in `draw()`.
+fn desktop_entries() -> &'static Vec<DesktopEntry> {
+    static ENTRIES: OnceLock<Vec<DesktopEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let mut out = Vec::new();
+        for dir in desktop_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
                 }
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            // Match on StartupWMClass first (authoritative), then on the file
-            // name, which is how most entries are named after their class.
-            let matches = wm_class.as_deref() == Some(needle.as_str())
-                || stem == needle
-                || stem.replace(['-', '_'], "") == needle.replace(['-', '_'], "");
-            if matches {
-                if let Some(icon) = icon {
-                    return Some(icon);
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut name = String::new();
+                let mut icon = String::new();
+                let mut wm_class = None;
+                let mut exec = None;
+                let mut in_main = false;
+                let mut seen_main = false;
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        // Only the first `[Desktop Entry]` group matters.
+                        if line == "[Desktop Entry]" && !seen_main {
+                            in_main = true;
+                            seen_main = true;
+                        } else {
+                            in_main = false;
+                        }
+                        continue;
+                    }
+                    if !in_main {
+                        continue;
+                    }
+                    if let Some(v) = line.strip_prefix("Name=") {
+                        if name.is_empty() {
+                            name = v.trim().to_string();
+                        }
+                    } else if let Some(v) = line.strip_prefix("Icon=") {
+                        icon = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
+                        wm_class = Some(v.trim().to_lowercase());
+                    } else if let Some(v) = line.strip_prefix("Exec=") {
+                        exec = Some(v.trim().to_string());
+                    }
                 }
+                if icon.is_empty() {
+                    continue;
+                }
+                out.push(DesktopEntry {
+                    stem,
+                    name,
+                    icon,
+                    wm_class,
+                    exec,
+                });
             }
         }
-    }
-    None
+        out
+    })
 }
 
-/// User overrides: `(title_substring, icon_name)` and `(class, icon_name)`.
-fn overrides() -> (Vec<(String, String)>, Vec<(String, String)>) {
-    let Ok(cfg) = maple_config::Config::load() else {
-        return (Vec::new(), Vec::new());
-    };
-    let o = cfg.modules.bar.icon_overrides;
-    let by_title = o
-        .titles
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v.clone()))
-        .collect();
-    let by_class = o
-        .classes
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), v.clone()))
-        .collect();
-    (by_title, by_class)
+/// Normalise a class/stem for comparison: lowercase, drop separators.
+fn norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
-/// Resolve the icon NAME for a window, honouring overrides.
+/// Split a window title / app name into comparable tokens.
+fn tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() > 1)
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Resolve the icon NAME for a window class, honouring overrides.
 ///
-/// `title` is checked before `class` on purpose: Wine/Proton games all report
-/// `steam_proton` as their class, so resolving by class gave every game the
-/// same icon.
+/// `class` is the WM_CLASS Hyprland reports (`tilix`, `vivaldi-stable`,
+/// `com.gexperts.Tilix`, `steam_proton`…).
 pub fn icon_name_for(class: &str, title: &str) -> Option<String> {
     let (by_title, by_class) = overrides();
     let t = title.to_lowercase();
@@ -209,14 +295,154 @@ pub fn icon_name_for(class: &str, title: &str) -> Option<String> {
             return Some(icon.clone());
         }
     }
-    // Proton/Wine: the class is shared, so fall back to the title as an icon
-    // name guess only when it looks like a real app name.
-    if c.contains("steam_proton") || c.contains("wine") {
-        if let Some(icon) = desktop_icon_for_class(&t) {
-            return Some(icon);
+
+    let entries = desktop_entries();
+    let needle = norm(class);
+
+    // 1. StartupWMClass (authoritative: the app declares it itself).
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.wm_class.as_deref() == Some(c.as_str()))
+    {
+        return Some(e.icon.clone());
+    }
+    // 2. File stem, exact then normalised. `tilix` -> `com.gexperts.Tilix`.
+    if let Some(e) = entries.iter().find(|e| e.stem.eq_ignore_ascii_case(class)) {
+        return Some(e.icon.clone());
+    }
+    if !needle.is_empty() {
+        if let Some(e) = entries.iter().find(|e| norm(&e.stem) == needle) {
+            return Some(e.icon.clone());
         }
     }
-    desktop_icon_for_class(class).or_else(|| Some(class.to_string()))
+    // 3. Exec basename: `Exec=/usr/bin/tilix` matches class `tilix`.
+    if !needle.is_empty() {
+        if let Some(e) = entries.iter().find(|e| {
+            e.exec
+                .as_deref()
+                .and_then(|x| x.split_whitespace().next())
+                .map(|bin| {
+                    let base = Path::new(bin)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(bin);
+                    norm(base) == needle
+                })
+                .unwrap_or(false)
+        }) {
+            return Some(e.icon.clone());
+        }
+    }
+    // 4. Name token overlap. `Tilix` vs class `tilix`; `Visual Studio Code`
+    //    vs class `code`.
+    let class_tokens = tokens(class);
+    if !class_tokens.is_empty() {
+        let mut best: Option<(&DesktopEntry, usize)> = None;
+        for e in entries {
+            let name_tokens = tokens(&e.name);
+            if name_tokens.is_empty() {
+                continue;
+            }
+            let shared: usize = name_tokens
+                .iter()
+                .filter(|t| class_tokens.contains(t))
+                .map(|t| t.len())
+                .sum();
+            if shared == 0 {
+                continue;
+            }
+            // Require a distinctive token so a generic name cannot steal it.
+            if !name_tokens
+                .iter()
+                .any(|t| t.len() >= 4 && class_tokens.contains(t))
+            {
+                continue;
+            }
+            if best.map(|(_, s)| shared > s).unwrap_or(true) {
+                best = Some((e, shared));
+            }
+        }
+        if let Some((e, _)) = best {
+            return Some(e.icon.clone());
+        }
+    }
+    // 5. Proton/Wine: the class is shared by every game, so the title is the
+    //    only unique key. Match the title against the entry names.
+    if c.contains("steam_proton") || c.contains("wine") {
+        let title_tokens = tokens(title);
+        if !title_tokens.is_empty() {
+            let mut best: Option<(&DesktopEntry, usize)> = None;
+            for e in entries {
+                let name_tokens = tokens(&e.name);
+                if name_tokens.is_empty() {
+                    continue;
+                }
+                let shared: usize = name_tokens
+                    .iter()
+                    .filter(|t| title_tokens.contains(t))
+                    .map(|t| t.len())
+                    .sum();
+                if shared == 0 {
+                    continue;
+                }
+                if best.map(|(_, s)| shared > s).unwrap_or(true) {
+                    best = Some((e, shared));
+                }
+            }
+            if let Some((e, _)) = best {
+                return Some(e.icon.clone());
+            }
+        }
+    }
+    // 6. Last resort: the class itself is usually the icon name.
+    Some(class.to_string())
+}
+
+/// User overrides: `(title_substring, icon_name)` and `(class, icon_name)`.
+///
+/// Cached: `Config::load()` parses the whole JSON config, and this used to run
+/// on every frame for every workspace.
+fn overrides_cache() -> &'static Mutex<(Vec<(String, String)>, Vec<(String, String)>)> {
+    static OV: OnceLock<Mutex<(Vec<(String, String)>, Vec<(String, String)>)>> = OnceLock::new();
+    OV.get_or_init(|| Mutex::new((Vec::new(), Vec::new())))
+}
+
+fn overrides() -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let cell = overrides_cache();
+    if let Ok(guard) = cell.lock() {
+        if !guard.0.is_empty() || !guard.1.is_empty() {
+            return guard.clone();
+        }
+    }
+    let Ok(cfg) = maple_config::Config::load() else {
+        return (Vec::new(), Vec::new());
+    };
+    let o = cfg.modules.bar.icon_overrides;
+    let by_title: Vec<(String, String)> = o
+        .titles
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), v.clone()))
+        .collect();
+    let by_class: Vec<(String, String)> = o
+        .classes
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), v.clone()))
+        .collect();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = (by_title.clone(), by_class.clone());
+    }
+    (by_title, by_class)
+}
+
+/// Drop the cached overrides so a change made in Ajustes takes effect without
+/// restarting the bar.
+pub fn invalidate_caches() {
+    if let Ok(mut guard) = cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = overrides_cache().lock() {
+        *guard = (Vec::new(), Vec::new());
+    }
 }
 
 /// Paint the real icon for a window, centred at `(cx, cy)`.
@@ -232,9 +458,12 @@ pub fn draw_app_icon(
     cy: f64,
 ) -> bool {
     let Some(name) = icon_name_for(class, title) else { return false };
-    let Some(path) = find_icon_file(&name) else { return false };
+    // The resolved name may not exist on disk (a class that is not an icon
+    // name). Try the class itself before giving up.
+    let path = find_icon_file(&name).or_else(|| find_icon_file(class));
+    let Some(path) = path else { return false };
 
-    let key = path.to_string_lossy().to_string();
+    let key = format!("{}@{}", path.to_string_lossy(), size.round() as u32);
     let mut guard = match cache().lock() {
         Ok(g) => g,
         Err(_) => return false,
@@ -244,8 +473,10 @@ pub fn draw_app_icon(
         // SVG cannot be decoded by cairo. `rsvg-convert` is part of librsvg,
         // which every GTK desktop already ships, so rasterise once and cache
         // the PNG bytes: the bar repaints at 60 fps and must not fork per frame.
+        // Rasterise at 4x the target so the downscale stays crisp on HiDPI and
+        // when the active workspace grows the icon.
         let bytes = if path.extension().and_then(|e| e.to_str()) == Some("svg") {
-            rasterize_svg(&bytes, size)?
+            rasterize_svg(&bytes, (size * 4.0).max(64.0))?
         } else {
             bytes
         };
@@ -289,6 +520,25 @@ mod tests {
             let file = name.as_deref().and_then(find_icon_file);
             assert!(file.is_some(), "no icon resolved for class {class}");
         }
+    }
+
+    #[test]
+    fn tilix_resolves_through_its_desktop_entry() {
+        // Hyprland reports the class as `tilix`; the entry is
+        // `com.gexperts.Tilix.desktop` with no StartupWMClass, so only the
+        // Exec/Name fallbacks can find it.
+        let name = icon_name_for("tilix", "Tilix: ~");
+        let file = name.as_deref().and_then(find_icon_file);
+        assert!(file.is_some(), "tilix icon not resolved: {name:?}");
+    }
+
+    #[test]
+    fn desktop_action_icons_are_ignored() {
+        // Telegram's .desktop declares `Icon=application-exit` inside its
+        // `[Desktop Action quit]` group. Reading that group made the app
+        // resolve to the "exit" icon.
+        let name = icon_name_for("org.telegram.desktop", "");
+        assert_ne!(name.as_deref(), Some("application-exit"));
     }
 
     #[test]

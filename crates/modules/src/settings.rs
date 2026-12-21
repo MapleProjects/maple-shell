@@ -27,6 +27,11 @@ pub fn spec() -> maple_core::Spec {
     )
     .keyboard(KeyboardInteractivity::OnDemand)
     .exclusive_zone(-1)
+    // 16 ms tick: the panel animates its hover/press feedback and the page
+    // transition, exactly like the bar's liquid indicator. Without a tick the
+    // panel could only repaint on pointer events, so every hover was an
+    // instant jump instead of a fade.
+    .tick(std::time::Duration::from_millis(16))
     .topics(&["theme.", "settings."])
 }
 
@@ -50,6 +55,8 @@ enum Page {
     Panels,
     /// Iconos y textos de la shell, todos en un sitio.
     IconsAndText,
+    /// Monitores: resolución, escala, refresco, rotación y posición.
+    Display,
     // --- Sistema ---
     Notifications,
     Power,
@@ -64,7 +71,7 @@ enum Page {
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 14] = [
+    const ALL: [Page; 15] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
@@ -72,6 +79,7 @@ impl Page {
         Page::Bar,
         Page::Panels,
         Page::IconsAndText,
+        Page::Display,
         Page::Notifications,
         Page::Power,
         Page::Hyprland,
@@ -90,6 +98,7 @@ impl Page {
             Page::Bar => "Barra",
             Page::Panels => "Paneles",
             Page::IconsAndText => "Iconos y textos",
+            Page::Display => "Pantalla",
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
             Page::Hyprland => "Hyprland",
@@ -109,6 +118,7 @@ impl Page {
             Page::Bar => "toast",
             Page::Panels => "dashboard",
             Page::IconsAndText => "label",
+            Page::Display => "monitor",
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
             Page::Hyprland => "select_window_2",
@@ -128,6 +138,7 @@ impl Page {
             Page::Bar => "Contenido y disposición de la barra",
             Page::Panels => "Sidebar, dock, OSD y controles de medios",
             Page::IconsAndText => "Iconos de aplicaciones, dock y etiquetas",
+            Page::Display => "Resolución, escala, refresco, rotación y posición",
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
             Page::Hyprland => "Compositor: monitores, recarga y versión",
@@ -145,6 +156,7 @@ impl Page {
                 Category::Appearance
             }
             Page::Bar | Page::Panels | Page::IconsAndText => Category::Interface,
+            Page::Display => Category::Display,
             Page::Notifications | Page::Power => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
             Page::Connections => Category::Connections,
@@ -159,16 +171,20 @@ enum Category {
     Connections,
     Appearance,
     Interface,
+    /// Monitores: su propia categoría de nivel superior, entre Interfaz y
+    /// Sistema, como en end4-pC.
+    Display,
     System,
     Advanced,
     Updates,
 }
 
 impl Category {
-    const ALL: [Category; 6] = [
+    const ALL: [Category; 7] = [
         Category::Connections,
         Category::Appearance,
         Category::Interface,
+        Category::Display,
         Category::System,
         Category::Advanced,
         Category::Updates,
@@ -179,6 +195,7 @@ impl Category {
             Category::Connections => "Conexiones",
             Category::Appearance => "Apariencia",
             Category::Interface => "Interfaz",
+            Category::Display => "Pantalla",
             Category::System => "Sistema",
             Category::Advanced => "Avanzado",
             Category::Updates => "Actualizaciones",
@@ -190,6 +207,7 @@ impl Category {
             Category::Connections => "wifi",
             Category::Appearance => "palette",
             Category::Interface => "dashboard",
+            Category::Display => "monitor",
             Category::System => "settings",
             Category::Advanced => "build",
             Category::Updates => "system_update",
@@ -206,6 +224,7 @@ impl Category {
             Category::Connections => "WiFi · Bluetooth · Punto de acceso",
             Category::Appearance => "Colores, transparencia, escala y fondo",
             Category::Interface => "Barra, paneles y sus componentes",
+            Category::Display => "Monitores, resolución, escala y orientación",
             Category::System => "Notificaciones, energía y conexiones",
             Category::Advanced => "Compositor e información del sistema",
             Category::Updates => "Componentes de maple-shell y paquetes del sistema",
@@ -317,8 +336,23 @@ enum Action {
     ToggleUpdates,
     // Hyprland
     ReloadHyprland,
-    // Footer
-    Close,
+    // Pantalla
+    /// Select which monitor the page is editing.
+    SelectMonitor(usize),
+    /// Enable or disable the selected monitor.
+    ToggleMonitorEnabled,
+    /// Cycle the selected monitor's resolution/refresh mode.
+    CycleMonitorMode,
+    /// Cycle the selected monitor's rotation.
+    CycleMonitorTransform,
+    /// Nudge the selected monitor's scale by `delta` (in 0.05 steps).
+    NudgeMonitorScale(i32),
+    /// Nudge the selected monitor's X position by `delta` pixels.
+    NudgeMonitorX(i32),
+    /// Nudge the selected monitor's Y position by `delta` pixels.
+    NudgeMonitorY(i32),
+    /// Re-read the monitor list from the compositor.
+    RefreshMonitors,
 }
 
 pub struct Settings {
@@ -367,6 +401,30 @@ pub struct Settings {
     override_title: String,
     /// Buffer of the icon-override icon-name field.
     override_icon: String,
+    /// Monitors read from the compositor, and which one the page edits.
+    monitors: Vec<super::display::Monitor>,
+    selected_monitor: usize,
+    /// When the monitor list was last read, so the page does not fork
+    /// `hyprctl` on every frame.
+    monitors_at: Option<std::time::Instant>,
+    /// Hover fade 0..1 for the element under the pointer. Driven by the tick
+    /// with the same exponential follower the bar uses, so the highlight
+    /// eases in and out instead of snapping.
+    hover_alpha: f64,
+    /// Target for `hover_alpha`.
+    hover_alpha_target: f64,
+    /// Last tick instant, for frame-rate independent smoothing.
+    last_tick: Option<std::time::Instant>,
+    /// Page transition progress 0..1: 0 = the new page just started sliding
+    /// in, 1 = settled. Reset on every page/category change.
+    page_anim: f64,
+    /// Press feedback 0..1: a quick pulse on the element that was clicked.
+    press_alpha: f64,
+    /// Action that was pressed, so the pulse is painted on the right control.
+    pressed: Option<Action>,
+    /// Rect of the panel card as drawn last frame: a press outside it closes
+    /// the panel.
+    panel_rect: Option<(f64, f64, f64, f64)>,
 }
 
 impl Settings {
@@ -399,6 +457,16 @@ impl Settings {
             focused_field: None,
             override_title: String::new(),
             override_icon: String::new(),
+            monitors: Vec::new(),
+            selected_monitor: 0,
+            monitors_at: None,
+            hover_alpha: 0.0,
+            hover_alpha_target: 0.0,
+            last_tick: None,
+            page_anim: 1.0,
+            press_alpha: 0.0,
+            pressed: None,
+            panel_rect: None,
         }
     }
 
@@ -577,6 +645,118 @@ impl Settings {
         self.apply_live();
     }
 
+    /// Advance every animation by `dt` seconds. Returns true when something
+    /// moved, so the caller knows it must repaint.
+    ///
+    /// Same exponential follower the bar uses: frame-rate independent, fast at
+    /// the start and asymptotic at the end, so the motion reads the same at 60
+    /// and 120 Hz.
+    fn animate(&mut self, dt: f64) -> bool {
+        let mut dirty = false;
+        let eps = 0.0008;
+        let follow = |value: &mut f64, target: f64, tau: f64| -> bool {
+            let diff = target - *value;
+            if diff.abs() <= eps {
+                if *value != target {
+                    *value = target;
+                    return true;
+                }
+                return false;
+            }
+            let k = 1.0 - (-dt / tau).exp();
+            *value += diff * k;
+            true
+        };
+        // Hover highlight: 120 ms in, 200 ms out (leaving should feel lighter
+        // than entering, like Material's state layer).
+        let hover_tau = if self.hover_alpha_target > self.hover_alpha {
+            0.12
+        } else {
+            0.20
+        };
+        dirty |= follow(&mut self.hover_alpha, self.hover_alpha_target, hover_tau);
+        // Page transition: 220 ms slide + fade.
+        dirty |= follow(&mut self.page_anim, 1.0, 0.22);
+        // Press pulse: decays back to 0 on its own.
+        dirty |= follow(&mut self.press_alpha, 0.0, 0.18);
+        dirty
+    }
+
+    /// Material 3 state layer: the tinted wash painted under a hovered or
+    /// pressed control. The bar uses the same recipe (8 % of `primary`), so the
+    /// whole shell reacts with one visual language instead of the near-white
+    /// `layer1_hover` that read as a grey blob on the translucent panel.
+    fn state_layer(&self, theme: &Theme, amount: f64) -> maple_theme::Rgba {
+        theme.colors.primary.with_alpha((0.14 * amount.clamp(0.0, 1.0)) as f32)
+    }
+
+    /// Surface colour for a nested card, following the panel's transparency.
+    ///
+    /// The panel itself is translucent now, so painting opaque `layer1_base`
+    /// cards on top of it made them read as solid blocks pasted on glass. Every
+    /// nested surface derives its alpha from the same effective transparency so
+    /// the whole panel is consistently translucent.
+    fn card_bg(&self, theme: &Theme, layer: u8) -> maple_theme::Rgba {
+        let t = theme.transparency_for("settings").clamp(0.0, 1.0);
+        // Nested surfaces are a bit more opaque than the panel so they still
+        // read as raised cards over it.
+        let alpha = (1.0 - t * 0.85).clamp(0.0, 1.0);
+        let base = match layer {
+            0 => theme.colors.layer0_base,
+            1 => theme.colors.layer1_base,
+            2 => theme.colors.layer2_base,
+            _ => theme.colors.layer3_base,
+        };
+        base.with_alpha(alpha)
+    }
+
+    /// Animated hover amount 0..1 for one control.
+    ///
+    /// Returns the eased `hover_alpha` when the control is the one under the
+    /// pointer, and 0 otherwise. Painting the highlight with this instead of a
+    /// boolean is what makes the hover fade in and out like the bar's state
+    /// layer instead of snapping on and off.
+    fn hover_for(&self, action: &Action) -> f64 {
+        if self.hovered.as_ref() == Some(action) {
+            self.hover_alpha
+        } else {
+            0.0
+        }
+    }
+
+    /// Press pulse 0..1 for one control: 1 right after the click, decaying to 0.
+    fn press_for(&self, action: &Action) -> f64 {
+        if self.pressed.as_ref() == Some(action) {
+            self.press_alpha
+        } else {
+            0.0
+        }
+    }
+
+    /// Start the page transition: the new content slides in from the right.
+    fn start_page_anim(&mut self) {
+        self.page_anim = 0.0;
+    }
+
+    /// Apply one monitor's settings live and persist them.
+    ///
+    /// Both steps are best-effort: a failure to write the Lua file must not
+    /// stop the live change from taking effect, and vice versa. The status line
+    /// reports whichever failed so the user is not left guessing.
+    fn commit_monitor(&mut self, m: super::display::Monitor) {
+        let applied = super::display::apply_monitor(&m);
+        let saved = super::display::save_monitor(&m);
+        self.status = match (applied, saved) {
+            (Ok(()), Ok(())) => format!("{} actualizado", m.name),
+            (Err(e), _) => format!("No se pudo aplicar: {e}"),
+            (_, Err(e)) => format!("Aplicado, pero no se guardó: {e}"),
+        };
+        // Re-read so the panel shows what the compositor actually accepted
+        // (a mode the output rejects leaves the old one in place).
+        self.monitors = super::display::read_monitors();
+        self.monitors_at = Some(std::time::Instant::now());
+    }
+
     fn cycle_color(&mut self, key: &str) {
         const PRESETS: [&str; 8] = [
             "#B1C5FF", "#E0BBDD", "#B5CCBA", "#FFB4AB", "#FFD8E4", "#C0C6DC", "#8D6D8C", "#6076AC",
@@ -692,9 +872,57 @@ impl Module for Settings {
         let panel_h = (h * 0.88).max(wanted_h).min(h - self.s(40.0));
         let px = (w - panel_w) / 2.0;
         let py = (h - panel_h) / 2.0;
+        // Remember the card's rect: a press outside it closes the panel, which
+        // is now the only way to dismiss it besides Escape.
+        self.panel_rect = Some((px, py, panel_w, panel_h));
         let radius = theme.rounding.large as f64;
-        fill_rounded(cr, px, py, panel_w, panel_h, radius, theme.colors.layer1_base);
+
+        // ---- Panel surface ----
+        //
+        // The panel used to be painted with `layer1_base`, a token that is
+        // ALWAYS opaque: the transparency slider had no effect on it at all,
+        // which is why the menu looked like a solid slab while every other
+        // surface of the shell followed the setting. It now resolves the
+        // effective transparency for the `settings` component (global value, or
+        // the per-component override when the global switch is off) and applies
+        // it to the base colour, exactly like the sidebar does.
+        let effective_t = theme.transparency_for("settings").clamp(0.0, 1.0);
+        let panel_bg = theme.colors.layer1_base.with_alpha(1.0 - effective_t);
+
+        // Soft drop shadow: a few stacked rounded rects with decreasing alpha
+        // read as a blur without needing a real gaussian pass. It lifts the
+        // card off the wallpaper and is what makes the panel look modern
+        // instead of a flat rectangle pasted on the screen.
+        let shadow = theme.colors.shadow;
+        for (i, spread) in [self.s(18.0), self.s(12.0), self.s(6.0)].iter().enumerate() {
+            let a = 0.05 + 0.03 * i as f32;
+            fill_rounded(
+                cr,
+                px - spread,
+                py - spread + self.s(6.0),
+                panel_w + spread * 2.0,
+                panel_h + spread * 2.0,
+                radius + spread,
+                shadow.with_alpha(a),
+            );
+        }
+
+        fill_rounded(cr, px, py, panel_w, panel_h, radius, panel_bg);
+
+        // Hairline border: brighter on the top edge, which reads as a light
+        // source above the card (the same trick Material 3 uses for elevated
+        // surfaces).
         stroke_rounded(cr, px, py, panel_w, panel_h, radius, 1.0, theme.colors.layer0_border);
+        stroke_rounded(
+            cr,
+            px + 0.5,
+            py + 0.5,
+            panel_w - 1.0,
+            panel_h - 1.0,
+            radius - 0.5,
+            1.0,
+            theme.colors.outline_variant.with_alpha(0.35),
+        );
 
         // Header.
         draw_text(
@@ -707,14 +935,24 @@ impl Module for Settings {
             1.0,
             px + self.s(24.0),
             py + self.s(18.0),
-            Some(panel_w - self.s(120.0)),
+            Some(panel_w - self.s(48.0)),
             true,
         );
-        let close_x = px + panel_w - self.s(44.0);
-        let close_y = py + self.s(16.0);
-        fill_rounded(cr, close_x, close_y, self.s(28.0), self.s(28.0), self.s(14.0), theme.colors.layer2_base);
-        draw_icon(cr, theme, "close", self.s(18.0), theme.colors.on_layer2, 1.0, close_x + self.s(14.0), close_y + self.s(14.0));
-        self.hits.push(Hit { x: close_x, y: close_y, w: self.s(28.0), h: self.s(28.0), action: Action::Close });
+        // No close button: the panel closes when the user clicks outside it
+        // (see the `PointerPress` handler) or presses Escape. A dedicated X in
+        // the corner was redundant chrome on a floating card.
+
+        // Header divider: separates the title bar from the content without a
+        // hard line.
+        fill_rounded(
+            cr,
+            px + self.s(16.0),
+            py + self.s(56.0),
+            panel_w - self.s(32.0),
+            1.0,
+            0.5,
+            theme.colors.outline_variant.with_alpha(0.25),
+        );
 
         // Two-level navigation, like Android Settings:
         //   level 1 -> the category list (big rows, one per group)
@@ -736,21 +974,35 @@ impl Module for Settings {
                     // behind the icon. The icon keeps its colour (on_layer1)
                     // unless selected, when it becomes on_secondary_container
                     // and filled. The label never gets a background.
-                    let hovered = self.hovered == Some(Action::SelectCategory(category));
+                    let action = Action::SelectCategory(category);
+                    let hover = self.hover_for(&action);
+                    let press = self.press_for(&action);
                     let active = self.open_category == Some(category);
 
-                    // Highlight pill behind the icon only.
+                    // Highlight pill behind the icon only, faded by the
+                    // animation so it eases in instead of snapping.
                     let pill = self.s(34.0);
                     let px_icon = nav_x + self.s(8.0);
                     let py_icon = nav_y + (row_h - pill) / 2.0;
                     let pill_fill = if active {
                         theme.colors.secondary_container
-                    } else if hovered {
-                        theme.colors.layer1_hover
                     } else {
-                        theme.colors.layer1_hover.transparentize(1.0)
+                        self.state_layer(theme, hover)
                     };
-                    fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+                    if active || hover > 0.002 {
+                        fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+                    }
+                    if press > 0.002 {
+                        fill_rounded(
+                            cr,
+                            px_icon,
+                            py_icon,
+                            pill,
+                            pill,
+                            pill / 2.0,
+                            theme.colors.primary.with_alpha((0.18 * press) as f32),
+                        );
+                    }
 
                     // Icon: colour by state, never darkened.
                     let icon_color = if active {
@@ -764,7 +1016,7 @@ impl Module for Settings {
                         category.icon(),
                         self.s(19.0),
                         icon_color,
-                        if active || hovered { 1.0 } else { 0.92 },
+                        if active { 1.0 } else { 0.92 + 0.08 * hover },
                         px_icon + pill / 2.0,
                         py_icon + pill / 2.0,
                     );
@@ -820,7 +1072,7 @@ impl Module for Settings {
                     nav_w,
                     back_h,
                     theme.rounding.small as f64,
-                    theme.colors.layer1_base,
+                    self.card_bg(theme, 1),
                 );
                 draw_icon(cr, theme, "arrow_back", self.s(17.0), theme.colors.primary, 1.0, nav_x + self.s(18.0), nav_y + back_h / 2.0);
                 draw_text(
@@ -867,19 +1119,32 @@ impl Module for Settings {
                     .clamp(self.s(44.0), self.s(72.0));
                 for page in category.pages() {
                     let selected = page == self.page;
-                    let hovered = self.hovered == Some(Action::SelectPage(page));
+                    let action = Action::SelectPage(page);
+                    let hover = self.hover_for(&action);
+                    let press = self.press_for(&action);
 
                     let pill = self.s(32.0);
                     let px_icon = nav_x + self.s(8.0);
                     let py_icon = nav_y + (row_h - pill) / 2.0;
                     let pill_fill = if selected {
                         theme.colors.secondary_container
-                    } else if hovered {
-                        theme.colors.layer1_hover
                     } else {
-                        theme.colors.layer1_hover.transparentize(1.0)
+                        self.state_layer(theme, hover)
                     };
-                    fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+                    if selected || hover > 0.002 {
+                        fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
+                    }
+                    if press > 0.002 {
+                        fill_rounded(
+                            cr,
+                            px_icon,
+                            py_icon,
+                            pill,
+                            pill,
+                            pill / 2.0,
+                            theme.colors.primary.with_alpha((0.18 * press) as f32),
+                        );
+                    }
 
                     let icon_color = if selected {
                         theme.colors.on_secondary_container
@@ -892,7 +1157,7 @@ impl Module for Settings {
                         page.icon(),
                         self.s(18.0),
                         icon_color,
-                        if selected || hovered { 1.0 } else { 0.92 },
+                        if selected { 1.0 } else { 0.92 + 0.08 * hover },
                         px_icon + pill / 2.0,
                         py_icon + pill / 2.0,
                     );
@@ -949,6 +1214,15 @@ impl Module for Settings {
         cr.rectangle(cx - self.s(8.0), content_top, cw + self.s(16.0), content_h);
         cr.clip();
 
+        // Page transition: the new content slides in from the right and fades
+        // in, like Android's fragment transition. `page_anim` runs 0 -> 1 over
+        // ~220 ms; the offset is applied to the whole content block so the
+        // title, the controls and the scrollbar all move together.
+        let page_eased = maple_theme::Animation::ease_out(self.page_anim as f32) as f64;
+        if page_eased < 0.999 {
+            cr.translate((1.0 - page_eased) * self.s(28.0), 0.0);
+        }
+
         // Page title + description (only when a category is open).
         if self.open_category.is_some() {
             cr.save().ok();
@@ -961,7 +1235,7 @@ impl Module for Settings {
                 self.fs(theme.fonts.size.larger),
                 pango::Weight::Semibold,
                 theme.colors.on_layer1,
-                1.0,
+                0.35 + 0.65 * page_eased,
                 cx,
                 content_top - self.scroll,
                 Some(cw),
@@ -974,7 +1248,7 @@ impl Module for Settings {
                 self.fs(theme.fonts.size.small),
                 pango::Weight::Normal,
                 theme.colors.on_layer1,
-                0.6,
+                0.6 * (0.35 + 0.65 * page_eased),
                 cx,
                 content_top - self.scroll + self.s(24.0),
                 Some(cw),
@@ -1024,7 +1298,7 @@ impl Module for Settings {
             let n = shortcuts.len() as f64;
             let row_h = ((avail - self.s(6.0) * (n - 1.0)) / n).clamp(self.s(52.0), self.s(88.0));
             for page in shortcuts {
-                fill_rounded(cr, cx, qy, cw, row_h, theme.rounding.normal as f64, theme.colors.layer1_base);
+                fill_rounded(cr, cx, qy, cw, row_h, theme.rounding.normal as f64, self.card_bg(theme, 1));
                 draw_icon(cr, theme, page.icon(), self.s(20.0), theme.colors.primary, 1.0, cx + self.s(26.0), qy + row_h / 2.0);
                 draw_text(
                     cr,
@@ -1070,6 +1344,7 @@ impl Module for Settings {
             Page::Bar => cy = self.draw_bar(cr, theme, cx, cy, cw),
             Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
             Page::IconsAndText => cy = self.draw_icons_and_text(cr, theme, cx, cy, cw),
+            Page::Display => cy = self.draw_display(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
             Page::Connections => cy = self.draw_network(cr, theme, cx, cy, cw),
@@ -1088,7 +1363,7 @@ impl Module for Settings {
         if self.content_used > content_h {
             let track_x = cx + cw + self.s(6.0);
             let track_w = self.s(4.0);
-            fill_rounded(cr, track_x, content_top, track_w, content_h, track_w / 2.0, theme.colors.layer2_base);
+            fill_rounded(cr, track_x, content_top, track_w, content_h, track_w / 2.0, self.card_bg(theme, 2));
             let frac = (content_h / self.content_used) as f64;
             let thumb_h = (content_h * frac).max(self.s(24.0));
             let max_scroll = (self.content_used - content_h).max(1.0);
@@ -1119,16 +1394,44 @@ impl Module for Settings {
 
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
+            ModuleEvent::Tick => {
+                let now = std::time::Instant::now();
+                let dt = self
+                    .last_tick
+                    .map(|t| now.duration_since(t).as_secs_f64())
+                    .unwrap_or(0.016)
+                    .clamp(0.0, 0.1);
+                self.last_tick = Some(now);
+                if self.animate(dt) {
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
+                }
+            }
             ModuleEvent::PointerPress(b, x, y) => {
                 if b != 1 {
                     return Flow::Idle;
                 }
+                // A click outside the card closes the panel. The surface covers
+                // the whole output (it is a full-screen overlay), so the area
+                // around the card is ours to receive the press: without this
+                // the only way out was Escape.
+                if let Some((rx, ry, rw, rh)) = self.panel_rect {
+                    let inside = x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+                    if !inside {
+                        return Flow::Exit;
+                    }
+                }
                 if let Some(action) = self.hit(x, y) {
+                    // Press pulse: the clicked control flashes for ~180 ms.
+                    self.pressed = Some(action.clone());
+                    self.press_alpha = 1.0;
                     match action {
                         Action::SelectPage(p) => {
                             self.page = p;
                             self.open_category = Some(p.category());
                             self.scroll = 0.0;
+                            self.start_page_anim();
                         }
                         Action::SelectCategory(c) => {
                             self.open_category = Some(c);
@@ -1137,12 +1440,13 @@ impl Module for Settings {
                                 self.page = *first;
                             }
                             self.scroll = 0.0;
+                            self.start_page_anim();
                         }
                         Action::BackToCategories => {
                             self.open_category = None;
                             self.scroll = 0.0;
+                            self.start_page_anim();
                         }
-                        Action::Close => return Flow::Exit,
                         Action::ToggleTransparency => {
                             self.config.personalization.transparency.enabled =
                                 !self.config.personalization.transparency.enabled;
@@ -1462,6 +1766,60 @@ impl Module for Settings {
                             let _ = std::process::Command::new("hyprctl").arg("reload").output();
                             self.status = "Hyprland recargado".into();
                         }
+                        // ---- Pantalla ----
+                        Action::SelectMonitor(i) => {
+                            self.selected_monitor = i;
+                        }
+                        Action::RefreshMonitors => {
+                            self.monitors = super::display::read_monitors();
+                            self.monitors_at = Some(std::time::Instant::now());
+                            if self.selected_monitor >= self.monitors.len() {
+                                self.selected_monitor = 0;
+                            }
+                            self.status = "Monitores actualizados".into();
+                        }
+                        Action::ToggleMonitorEnabled => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                m.enabled = !m.enabled;
+                                m.disabled = !m.enabled;
+                                self.commit_monitor(m);
+                            }
+                        }
+                        Action::CycleMonitorMode => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                if let Some((w, h, r)) = super::display::next_mode(&m) {
+                                    m.width = w;
+                                    m.height = h;
+                                    m.refresh = r;
+                                    self.commit_monitor(m);
+                                }
+                            }
+                        }
+                        Action::CycleMonitorTransform => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                m.transform = super::display::next_transform(m.transform);
+                                self.commit_monitor(m);
+                            }
+                        }
+                        Action::NudgeMonitorScale(delta) => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                let next = (m.scale + delta as f64 * 0.05).clamp(0.5, 3.0);
+                                m.scale = (next * 100.0).round() / 100.0;
+                                self.commit_monitor(m);
+                            }
+                        }
+                        Action::NudgeMonitorX(delta) => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                m.x = (m.x + delta).max(0);
+                                self.commit_monitor(m);
+                            }
+                        }
+                        Action::NudgeMonitorY(delta) => {
+                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
+                                m.y = (m.y + delta).max(0);
+                                self.commit_monitor(m);
+                            }
+                        }
                         slider => {
                             // Capture the track now: `tracks` is rebuilt every
                             // frame and would otherwise be empty mid-drag.
@@ -1500,6 +1858,7 @@ impl Module for Settings {
                 let action = self.hit(x, y);
                 if action != self.hovered {
                     self.hovered = action;
+                    self.hover_alpha_target = if self.hovered.is_some() { 1.0 } else { 0.0 };
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1516,6 +1875,7 @@ impl Module for Settings {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
+                    self.hover_alpha_target = 0.0;
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1748,7 +2108,7 @@ impl Settings {
                     .and_then(maple_theme::Rgba::from_hex)
                     .unwrap_or(theme.palette.primary);
                 let row_h = self.s(44.0);
-                fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, theme.colors.layer2_base);
+                fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, self.card_bg(theme, 2));
                 draw_text(
                     cr,
                     name,
@@ -1845,7 +2205,7 @@ impl Settings {
         // Live preview bar.
         let bar_w = w;
         let bar_h = self.s(8.0);
-        fill_rounded(cr, x, cy, bar_w, bar_h, bar_h / 2.0, theme.colors.layer2_base);
+        fill_rounded(cr, x, cy, bar_w, bar_h, bar_h / 2.0, self.card_bg(theme, 2));
         let t = self.anim_preview.clamp(0.0, 1.0) as f64;
         fill_rounded(cr, x, cy, bar_w * t, bar_h, bar_h / 2.0, theme.colors.primary);
         cy += bar_h + self.s(16.0);
@@ -2070,7 +2430,7 @@ impl Settings {
                 // Remove button.
                 let bw = self.s(28.0);
                 let bx = x + w - bw - self.s(10.0);
-                fill_rounded(cr, bx, cy + (row_h - bw) / 2.0, bw, bw, bw / 2.0, theme.colors.layer2_base);
+                fill_rounded(cr, bx, cy + (row_h - bw) / 2.0, bw, bw, bw / 2.0, self.card_bg(theme, 2));
                 draw_icon(cr, theme, "close", self.s(14.0), theme.colors.on_layer2, 1.0, bx + bw / 2.0, cy + row_h / 2.0);
                 self.hits.push(Hit {
                     x: bx,
@@ -2511,15 +2871,24 @@ impl Settings {
         action: Action,
     ) -> f64 {
         let row_h = self.s(44.0);
-        let hovered = self.hovered.as_ref() == Some(&action);
+        let hover = self.hover_for(&action);
         let bg = if active {
             theme.colors.primary_container
-        } else if hovered {
-            theme.colors.layer2_hover
         } else {
-            theme.colors.layer1_base
+            self.card_bg(theme, 1)
         };
         fill_rounded(cr, x, y, w, row_h, theme.rounding.small as f64, bg);
+        if hover > 0.002 {
+            fill_rounded(
+                cr,
+                x,
+                y,
+                w,
+                row_h,
+                theme.rounding.small as f64,
+                self.state_layer(theme, hover),
+            );
+        }
 
         let fg = if active {
             theme.colors.on_primary_container
@@ -2586,6 +2955,613 @@ impl Settings {
             cy = self.draw_toggle(cr, theme, x, cy, w, &format!("Icono: {id}"), enabled, Action::ToggleStatusIcon(id.to_string()));
         }
         cy
+    }
+
+    /// Pantalla: monitores, resolución, escala, refresco, rotación y posición.
+    ///
+    /// Mirrors end4-pC's `MonitorConfigOption` page: a monitor selector, a
+    /// visual layout preview and one row per parameter. Every change is applied
+    /// live through `hyprctl eval` and persisted in `~/.config/hypr/monitors.lua`.
+    fn draw_display(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+
+        // Refresh the monitor list at most once per second: `hyprctl` is a
+        // fork, and this page repaints on every hover.
+        let stale = self
+            .monitors_at
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(1))
+            .unwrap_or(true);
+        if stale {
+            self.monitors = super::display::read_monitors();
+            self.monitors_at = Some(std::time::Instant::now());
+            if self.selected_monitor >= self.monitors.len() {
+                self.selected_monitor = 0;
+            }
+        }
+
+        if self.monitors.is_empty() {
+            cy = self.draw_info(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "No se detectaron monitores. Comprueba que Hyprland esté en ejecución.",
+            );
+            return cy;
+        }
+
+        // ---- Monitor selector: one chip per output ----
+        cy = self.section_label(cr, theme, x, cy, w, "Monitores");
+        let chip_h = self.s(38.0);
+        let gap = self.s(8.0);
+        let mut chip_x = x;
+        for (i, m) in self.monitors.clone().iter().enumerate() {
+            let label = m.name.clone();
+            let (tw, _) = measure_text(
+                &label,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Medium,
+            );
+            let chip_w = tw + self.s(34.0);
+            if chip_x + chip_w > x + w {
+                chip_x = x;
+                cy += chip_h + gap;
+            }
+            let selected = i == self.selected_monitor;
+            let hover = self.hover_for(&Action::SelectMonitor(i));
+            let bg = if selected {
+                theme.colors.primary_container
+            } else {
+                self.card_bg(theme, 2)
+            };
+            fill_rounded(cr, chip_x, cy, chip_w, chip_h, chip_h / 2.0, bg);
+            if hover > 0.002 {
+                fill_rounded(
+                    cr,
+                    chip_x,
+                    cy,
+                    chip_w,
+                    chip_h,
+                    chip_h / 2.0,
+                    self.state_layer(theme, hover),
+                );
+            }
+            let fg = if selected {
+                theme.colors.on_primary_container
+            } else {
+                theme.colors.on_layer2
+            };
+            draw_icon(
+                cr,
+                theme,
+                if m.enabled { "monitor" } else { "tv_off" },
+                self.s(16.0),
+                fg,
+                1.0,
+                chip_x + self.s(16.0),
+                cy + chip_h / 2.0,
+            );
+            draw_text(
+                cr,
+                &label,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Medium,
+                fg,
+                1.0,
+                chip_x + self.s(28.0),
+                cy + self.s(10.0),
+                Some(chip_w - self.s(34.0)),
+                true,
+            );
+            self.hits.push(Hit {
+                x: chip_x,
+                y: cy,
+                w: chip_w,
+                h: chip_h,
+                action: Action::SelectMonitor(i),
+            });
+            chip_x += chip_w + gap;
+        }
+        cy += chip_h + self.s(14.0);
+
+        let Some(m) = self.monitors.get(self.selected_monitor).cloned() else {
+            return cy;
+        };
+
+        // ---- Layout preview: the monitors drawn to scale ----
+        cy = self.draw_monitor_layout(cr, theme, x, cy, w);
+
+        // ---- Selected monitor header ----
+        draw_text(
+            cr,
+            &format!("{} · {}", m.name, m.description),
+            &theme.fonts.family.title,
+            self.fs(theme.fonts.size.normal),
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            1.0,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(26.0);
+
+        // ---- Enabled ----
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Pantalla activada",
+            m.enabled,
+            Action::ToggleMonitorEnabled,
+        );
+
+        if !m.enabled {
+            cy = self.draw_info(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Pantalla desactivada: el resto de ajustes no se aplican.",
+            );
+            return cy;
+        }
+
+        // ---- Resolution & refresh ----
+        cy = self.draw_monitor_row(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "aspect_ratio",
+            "Resolución y refresco",
+            &m.mode_label(),
+            Action::CycleMonitorMode,
+        );
+
+        // ---- Orientation ----
+        cy = self.draw_monitor_row(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            super::display::transform_icon(m.transform),
+            "Orientación",
+            super::display::transform_label(m.transform),
+            Action::CycleMonitorTransform,
+        );
+
+        // ---- Scale: - / value / + ----
+        cy = self.draw_monitor_stepper(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "zoom_in",
+            "Escala",
+            &format!("{:.2}x", m.scale),
+            Action::NudgeMonitorScale(-5),
+            Action::NudgeMonitorScale(5),
+        );
+
+        // ---- Position X / Y ----
+        cy = self.draw_monitor_stepper(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "swap_horiz",
+            "Posición X",
+            &format!("{} px", m.x),
+            Action::NudgeMonitorX(-100),
+            Action::NudgeMonitorX(100),
+        );
+        cy = self.draw_monitor_stepper(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "swap_vert",
+            "Posición Y",
+            &format!("{} px", m.y),
+            Action::NudgeMonitorY(-100),
+            Action::NudgeMonitorY(100),
+        );
+
+        // ---- Refresh button ----
+        cy += self.s(6.0);
+        let bw = self.s(230.0);
+        let bh = self.s(36.0);
+        let hover = self.hover_for(&Action::RefreshMonitors);
+        fill_rounded(
+            cr,
+            x,
+            cy,
+            bw,
+            bh,
+            theme.rounding.small as f64,
+            theme.colors.primary,
+        );
+        if hover > 0.002 {
+            fill_rounded(
+                cr,
+                x,
+                cy,
+                bw,
+                bh,
+                theme.rounding.small as f64,
+                theme.colors.on_primary.with_alpha((0.12 * hover) as f32),
+            );
+        }
+        draw_icon(
+            cr,
+            theme,
+            "refresh",
+            self.s(16.0),
+            theme.colors.on_primary,
+            1.0,
+            x + self.s(20.0),
+            cy + bh / 2.0,
+        );
+        draw_text(
+            cr,
+            "Volver a leer monitores",
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_primary,
+            1.0,
+            x + self.s(34.0),
+            cy + self.s(10.0),
+            Some(bw - self.s(44.0)),
+            true,
+        );
+        self.hits.push(Hit {
+            x,
+            y: cy,
+            w: bw,
+            h: bh,
+            action: Action::RefreshMonitors,
+        });
+        cy += bh + self.s(12.0);
+
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Los cambios se aplican al instante y se guardan en ~/.config/hypr/monitors.lua.",
+        );
+        cy
+    }
+
+    /// A labelled row with a value on the right; clicking cycles the value.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_monitor_row(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        icon: &str,
+        label: &str,
+        value: &str,
+        action: Action,
+    ) -> f64 {
+        let row_h = self.s(46.0);
+        let hover = self.hover_for(&action);
+        fill_rounded(cr, x, y, w, row_h, theme.rounding.small as f64, self.card_bg(theme, 2));
+        if hover > 0.002 {
+            fill_rounded(
+                cr,
+                x,
+                y,
+                w,
+                row_h,
+                theme.rounding.small as f64,
+                self.state_layer(theme, hover),
+            );
+        }
+        draw_icon(
+            cr,
+            theme,
+            icon,
+            self.s(18.0),
+            theme.colors.primary,
+            1.0,
+            x + self.s(22.0),
+            y + row_h / 2.0,
+        );
+        draw_text(
+            cr,
+            label,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer2,
+            1.0,
+            x + self.s(42.0),
+            y + self.s(13.0),
+            Some(w * 0.5),
+            true,
+        );
+        let (vw, _) = measure_text(
+            value,
+            &theme.fonts.family.numbers,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+        );
+        draw_text(
+            cr,
+            value,
+            &theme.fonts.family.numbers,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer2,
+            0.85,
+            x + w - vw - self.s(34.0),
+            y + self.s(13.0),
+            None,
+            false,
+        );
+        draw_icon(
+            cr,
+            theme,
+            "chevron_right",
+            self.s(16.0),
+            theme.colors.on_layer2,
+            0.6,
+            x + w - self.s(18.0),
+            y + row_h / 2.0,
+        );
+        self.hits.push(Hit {
+            x,
+            y,
+            w,
+            h: row_h,
+            action,
+        });
+        y + row_h + self.s(6.0)
+    }
+
+    /// A labelled row with `-` / value / `+` steppers.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_monitor_stepper(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        icon: &str,
+        label: &str,
+        value: &str,
+        minus: Action,
+        plus: Action,
+    ) -> f64 {
+        let row_h = self.s(46.0);
+        fill_rounded(cr, x, y, w, row_h, theme.rounding.small as f64, self.card_bg(theme, 2));
+        draw_icon(
+            cr,
+            theme,
+            icon,
+            self.s(18.0),
+            theme.colors.primary,
+            1.0,
+            x + self.s(22.0),
+            y + row_h / 2.0,
+        );
+        draw_text(
+            cr,
+            label,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer2,
+            1.0,
+            x + self.s(42.0),
+            y + self.s(13.0),
+            Some(w * 0.45),
+            true,
+        );
+
+        // Value, centred between the two buttons.
+        let btn = self.s(30.0);
+        let plus_x = x + w - btn - self.s(8.0);
+        let minus_x = plus_x - btn - self.s(4.0);
+        let (vw, _) = measure_text(
+            value,
+            &theme.fonts.family.numbers,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+        );
+        draw_text(
+            cr,
+            value,
+            &theme.fonts.family.numbers,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer2,
+            0.9,
+            minus_x - vw - self.s(8.0),
+            y + self.s(13.0),
+            None,
+            false,
+        );
+
+        for (bx, action, glyph) in [
+            (minus_x, minus, "remove"),
+            (plus_x, plus, "add"),
+        ] {
+            let hover = self.hover_for(&action);
+            let bg = self.card_bg(theme, 3);
+            fill_rounded(cr, bx, y + (row_h - btn) / 2.0, btn, btn, btn / 2.0, bg);
+            if hover > 0.002 {
+                fill_rounded(
+                    cr,
+                    bx,
+                    y + (row_h - btn) / 2.0,
+                    btn,
+                    btn,
+                    btn / 2.0,
+                    self.state_layer(theme, hover),
+                );
+            }
+            let fg = theme.colors.on_layer3;
+            draw_icon(cr, theme, glyph, self.s(16.0), fg, 1.0, bx + btn / 2.0, y + row_h / 2.0);
+            self.hits.push(Hit {
+                x: bx,
+                y: y + (row_h - btn) / 2.0,
+                w: btn,
+                h: btn,
+                action,
+            });
+        }
+        y + row_h + self.s(6.0)
+    }
+
+    /// Draw the monitors to scale, side by side, with the selected one
+    /// highlighted. Mirrors end4-pC's `MonitorCanvas`.
+    fn draw_monitor_layout(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let monitors = self.monitors.clone();
+        if monitors.is_empty() {
+            return y;
+        }
+        let canvas_h = self.s(120.0);
+        fill_rounded(
+            cr,
+            x,
+            y,
+            w,
+            canvas_h,
+            theme.rounding.normal as f64,
+            self.card_bg(theme, 2),
+        );
+
+        // Bounding box of the whole layout, in logical pixels.
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for m in &monitors {
+            if !m.enabled {
+                continue;
+            }
+            let (mw, mh) = if m.transform % 2 == 1 {
+                (m.height, m.width)
+            } else {
+                (m.width, m.height)
+            };
+            min_x = min_x.min(m.x);
+            min_y = min_y.min(m.y);
+            max_x = max_x.max(m.x + mw as i32);
+            max_y = max_y.max(m.y + mh as i32);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return y + canvas_h + self.s(10.0);
+        }
+        let total_w = (max_x - min_x) as f64;
+        let total_h = (max_y - min_y) as f64;
+        let pad = self.s(12.0);
+        let scale = ((w - pad * 2.0) / total_w).min((canvas_h - pad * 2.0) / total_h);
+        let off_x = x + (w - total_w * scale) / 2.0;
+        let off_y = y + (canvas_h - total_h * scale) / 2.0;
+
+        for (i, m) in monitors.iter().enumerate() {
+            if !m.enabled {
+                continue;
+            }
+            let (mw, mh) = if m.transform % 2 == 1 {
+                (m.height, m.width)
+            } else {
+                (m.width, m.height)
+            };
+            let rx = off_x + (m.x - min_x) as f64 * scale;
+            let ry = off_y + (m.y - min_y) as f64 * scale;
+            let rw = mw as f64 * scale;
+            let rh = mh as f64 * scale;
+            let selected = i == self.selected_monitor;
+            let hover = self.hover_for(&Action::SelectMonitor(i));
+            let fill = if selected {
+                theme.colors.primary_container
+            } else {
+                self.card_bg(theme, 3)
+            };
+            fill_rounded(cr, rx, ry, rw, rh, self.s(4.0), fill);
+            if hover > 0.002 {
+                fill_rounded(
+                    cr,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    self.s(4.0),
+                    self.state_layer(theme, hover),
+                );
+            }
+            stroke_rounded(
+                cr,
+                rx,
+                ry,
+                rw,
+                rh,
+                self.s(4.0),
+                if selected { 2.0 } else { 1.0 },
+                if selected {
+                    theme.colors.primary
+                } else {
+                    theme.colors.outline_variant
+                },
+            );
+            let fg = if selected {
+                theme.colors.on_primary_container
+            } else {
+                theme.colors.on_layer3
+            };
+            let (tw, _) = measure_text(
+                &m.name,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.smallest),
+                pango::Weight::Medium,
+            );
+            if tw < rw - self.s(6.0) {
+                draw_text(
+                    cr,
+                    &m.name,
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.smallest),
+                    pango::Weight::Medium,
+                    fg,
+                    1.0,
+                    rx + (rw - tw) / 2.0,
+                    ry + rh / 2.0 - self.s(6.0),
+                    None,
+                    false,
+                );
+            }
+            self.hits.push(Hit {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                action: Action::SelectMonitor(i),
+            });
+        }
+        y + canvas_h + self.s(10.0)
     }
 
     fn draw_hyprland(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
@@ -2773,7 +3749,7 @@ impl Settings {
         ];
         for (icon, label, value) in rows {
             let row_h = self.s(40.0);
-            fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, theme.colors.layer2_base);
+            fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, self.card_bg(theme, 2));
             draw_icon(cr, theme, icon, self.s(17.0), theme.colors.primary, 0.9, x + self.s(20.0), cy + row_h / 2.0);
             draw_text(
                 cr,
@@ -2831,7 +3807,7 @@ impl Settings {
         let hw = self.s(96.0);
         let hh = self.s(28.0);
         let hx = x + w - hw - self.s(36.0);
-        fill_rounded(cr, hx, cy - self.s(4.0), hw, hh, theme.rounding.small as f64, theme.colors.layer2_base);
+        fill_rounded(cr, hx, cy - self.s(4.0), hw, hh, theme.rounding.small as f64, self.card_bg(theme, 2));
         draw_text(
             cr,
             &hex,
@@ -2847,7 +3823,7 @@ impl Settings {
         );
         // Close button.
         let cw = self.s(24.0);
-        fill_rounded(cr, x + w - cw, cy - self.s(4.0), cw, cw, cw / 2.0, theme.colors.layer2_base);
+        fill_rounded(cr, x + w - cw, cy - self.s(4.0), cw, cw, cw / 2.0, self.card_bg(theme, 2));
         draw_icon(cr, theme, "close", self.s(14.0), theme.colors.on_layer2, 1.0, x + w - cw / 2.0, cy - self.s(4.0) + cw / 2.0);
         self.hits.push(Hit { x: x + w - cw, y: cy - self.s(4.0), w: cw, h: cw, action: Action::PickerClose });
         cy += hh + self.s(10.0);
@@ -2956,9 +3932,11 @@ impl Settings {
         value: bool,
         action: Action,
     ) -> f64 {
-        // Hover: a subtle row highlight behind the label and the switch.
-        let hovered = self.hovered.as_ref() == Some(&action);
-        if hovered {
+        // Hover: a subtle row highlight behind the label and the switch,
+        // faded in/out by the animation instead of snapping.
+        let hover = self.hover_for(&action);
+        let press = self.press_for(&action);
+        if hover > 0.002 {
             fill_rounded(
                 cr,
                 x - self.s(8.0),
@@ -2966,7 +3944,19 @@ impl Settings {
                 w + self.s(16.0),
                 self.s(40.0),
                 theme.rounding.small as f64,
-                theme.colors.layer2_hover,
+                theme.colors.layer2_hover.with_alpha(hover as f32),
+            );
+        }
+        if press > 0.002 {
+            // Press pulse: a brighter overlay that fades out on its own.
+            fill_rounded(
+                cr,
+                x - self.s(8.0),
+                y - self.s(2.0),
+                w + self.s(16.0),
+                self.s(40.0),
+                theme.rounding.small as f64,
+                theme.colors.primary.with_alpha((0.10 * press) as f32),
             );
         }
         draw_text(
@@ -2986,7 +3976,7 @@ impl Settings {
         let sw_h = self.s(26.0);
         let sx = x + w - sw_w;
         let sy = y + self.s(2.0);
-        let bg = if value { theme.colors.primary } else { theme.colors.layer2_base };
+        let bg = if value { theme.colors.primary } else { self.card_bg(theme, 2) };
         fill_rounded(cr, sx, sy, sw_w, sw_h, sw_h / 2.0, bg);
         let knob = self.s(20.0);
         let kx = if value { sx + sw_w - knob - self.s(3.0) } else { sx + self.s(3.0) };
@@ -3026,7 +4016,10 @@ impl Settings {
         let v = value.clamp(0.0, 1.0);
         // Same full-row hover as the toggles: the highlight has to cover the
         // whole row, not just the label, or the pointer feedback looks broken.
-        if self.hovered.as_ref() == Some(&action) {
+        // Faded by the animation instead of snapping.
+        let hover = self.hover_for(&action);
+        let press = self.press_for(&action);
+        if hover > 0.002 {
             fill_rounded(
                 cr,
                 x - self.s(8.0),
@@ -3034,7 +4027,18 @@ impl Settings {
                 w + self.s(16.0),
                 self.s(46.0),
                 theme.rounding.small as f64,
-                theme.colors.layer2_hover,
+                theme.colors.layer2_hover.with_alpha(hover as f32),
+            );
+        }
+        if press > 0.002 {
+            fill_rounded(
+                cr,
+                x - self.s(8.0),
+                y - self.s(4.0),
+                w + self.s(16.0),
+                self.s(46.0),
+                theme.rounding.small as f64,
+                theme.colors.primary.with_alpha((0.10 * press) as f32),
             );
         }
         draw_text(
@@ -3073,12 +4077,13 @@ impl Settings {
             None,
             false,
         );
-        let hovered = self.hovered.as_ref() == Some(&action);
         let track_y = y + self.s(30.0);
-        let track_h = if hovered { self.s(10.0) } else { self.s(8.0) };
-        fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, theme.colors.layer2_base);
+        // The track thickens smoothly with the hover instead of jumping from
+        // 8 to 10 px, and the knob grows with it.
+        let track_h = self.s(8.0) + self.s(2.0) * hover;
+        fill_rounded(cr, x, track_y, w, track_h, track_h / 2.0, self.card_bg(theme, 2));
         fill_rounded(cr, x, track_y, w * v as f64, track_h, track_h / 2.0, theme.colors.primary);
-        let knob = self.s(18.0);
+        let knob = self.s(18.0) + self.s(2.0) * hover;
         let kx = x + w * v as f64 - knob / 2.0;
         fill_rounded(cr, kx, track_y + track_h / 2.0 - knob / 2.0, knob, knob, knob / 2.0, theme.colors.primary);
         // The whole row is clickable (label + value + track), not just the

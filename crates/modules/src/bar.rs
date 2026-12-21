@@ -465,88 +465,15 @@ impl Module for Bar {
         let _ = all_ids;
 
         self.ws_hits.clear();
-        for (idx, ws) in ws_list.iter().take(shown).enumerate() {
-            let active = ws.active || ws.id == self.state.active_workspace;
-            let cy = y + ws_button / 2.0;
-
-            // Every workspace is clickable, including empty ones, so the user
-            // can switch to a fresh workspace from the bar.
-            self.ws_hits.push((0.0, y, w, ws_button, ws.id));
-
-            let ws_hovered = self.hovered == Some(idx);
-            // Backgrounds are painted AFTER the loop as merged runs, so that
-            // two adjacent occupied workspaces read as one continuous shape
-            // instead of two stacked pills with a visible seam.
-            let _ = ws_hovered;
-
-            // Content: app icon when the workspace has windows (end4-pC
-            // `showWindows`), otherwise the workspace number.
-            // Foreground must contrast with the run painted behind it:
-            // active sits on `primary_container`, occupied on
-            // `secondary_container`, empty on nothing. Using `on_primary` here
-            // (as before) put near-white text on a near-white container, so the
-            // active workspace number was invisible.
-            let fg = if active {
-                theme.colors.on_primary_container
-            } else if !ws.classes.is_empty() {
-                theme.colors.on_secondary_container
-            } else {
-                theme.colors.on_layer1_inactive
-            };
-
-            if !ws.classes.is_empty() {
-                // end4-pC shows ONE icon per occupied workspace: the app with
-                // the largest window (`biggestWindowForWorkspace`), not the last
-                // one stacked. `dominant` carries that class.
-                let class = ws
-                    .dominant
-                    .as_deref()
-                    .or_else(|| ws.classes.last().map(|s| s.as_str()))
-                    .unwrap_or("");
-                // Prefer the app's REAL icon. The Material Symbol mapping is
-                // only a fallback for windows whose .desktop entry cannot be
-                // resolved (every browser used to look identical).
-                let title = ws.dominant_title.as_deref().unwrap_or("");
-                let drawn = maple_core::appicon::draw_app_icon(
-                    cr,
-                    class,
-                    title,
-                    theme.px(16.0),
-                    cx,
-                    cy,
-                );
-                if !drawn {
-                    let icon = class_icon(class);
-                    draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
-                }
-            } else {
-                let label = ws.id.to_string();
-                let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
-                draw_text(
-                    cr,
-                    &label,
-                    &theme.fonts.family.numbers,
-                    small,
-                    pango::Weight::Bold,
-                    fg,
-                    1.0,
-                    cx - tw / 2.0,
-                    cy - th / 2.0,
-                    None,
-                    false,
-                );
-            }
-            y += ws_button;
-        }
 
         // ---- Workspace backgrounds, painted as merged runs ----
         //
-        // The old code painted one pill per slot and then a solid `primary`
-        // capsule on top of the active one. That made the active workspace a
-        // loud block, darkened empty workspaces, and left a visible seam
-        // between two adjacent occupied slots.
+        // These MUST be painted before the icons and numbers: they used to be
+        // drawn after the content loop, so the active pill and the occupied
+        // runs covered the app icons completely and every workspace looked
+        // empty (only the number of the active one peeked through).
         //
-        // The rule now:
+        // The rule:
         //   * empty workspace  -> nothing painted at all
         //   * occupied         -> a soft `secondary_container` run
         //   * active           -> a soft `primary_container` run
@@ -658,6 +585,82 @@ impl Module for Bar {
                     tint,
                 );
             }
+        }
+
+        // ---- Workspace content: app icon or number, ON TOP of the runs ----
+        for (idx, ws) in ws_list.iter().take(shown).enumerate() {
+            let active = ws.active || ws.id == self.state.active_workspace;
+            let cy = y + ws_button / 2.0;
+
+            // Every workspace is clickable, including empty ones, so the user
+            // can switch to a fresh workspace from the bar.
+            self.ws_hits.push((0.0, y, w, ws_button, ws.id));
+
+            // Foreground must contrast with the run painted behind it:
+            // active sits on `primary_container`, occupied on
+            // `secondary_container`, empty on nothing.
+            let fg = if active {
+                theme.colors.on_primary_container
+            } else if !ws.classes.is_empty() {
+                theme.colors.on_secondary_container
+            } else {
+                theme.colors.on_layer1_inactive
+            };
+
+            if !ws.classes.is_empty() {
+                // end4-pC shows ONE icon per occupied workspace: the app with
+                // the largest window (`biggestWindowForWorkspace`), not the last
+                // one stacked. `dominant` carries that class.
+                let class = ws
+                    .dominant
+                    .as_deref()
+                    .or_else(|| ws.classes.last().map(|s| s.as_str()))
+                    .unwrap_or("");
+                // Prefer the app's REAL icon. The Material Symbol mapping is
+                // only a fallback for windows whose .desktop entry cannot be
+                // resolved (every browser used to look identical).
+                let title = ws.dominant_title.as_deref().unwrap_or("");
+                // end4-pC grows the icon slightly on the active workspace
+                // (`workspaceIconSize` vs `workspaceIconSizeShrinked`).
+                let icon_px = if active {
+                    theme.px(18.0)
+                } else {
+                    theme.px(16.0)
+                };
+                // `use_real_app_icons` was a dead config flag: nothing read it,
+                // so turning it off in Ajustes changed nothing. Honour it now.
+                let drawn = self.config.use_real_app_icons
+                    && maple_core::appicon::draw_app_icon(
+                        cr,
+                        class,
+                        title,
+                        icon_px,
+                        cx,
+                        cy,
+                    );
+                if !drawn {
+                    let icon = class_icon(class);
+                    draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
+                }
+            } else {
+                let label = ws.id.to_string();
+                let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
+                draw_text(
+                    cr,
+                    &label,
+                    &theme.fonts.family.numbers,
+                    small,
+                    pango::Weight::Bold,
+                    fg,
+                    1.0,
+                    cx - tw / 2.0,
+                    cy - th / 2.0,
+                    None,
+                    false,
+                );
+            }
+            let _ = idx;
+            y += ws_button;
         }
 
         // Block indicator (1-5 / 6-10 / …) so the user knows the bar is
