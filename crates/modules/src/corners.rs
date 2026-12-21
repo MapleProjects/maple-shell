@@ -39,6 +39,12 @@ pub struct ScreenCorners {
     hovered: Option<Corner>,
     /// Delay before the action fires.
     delay: Duration,
+    /// Last pointer position seen, so a corner only fires when the pointer is
+    /// RESTING there instead of merely passing through.
+    last_pos: Option<(f64, f64)>,
+    /// When the pointer last moved. A corner fires only after the pointer has
+    /// been still for `delay`.
+    last_move: Option<Instant>,
     /// Size of the surface the pointer events arrive on. With one surface per
     /// output this is the size of THAT screen, so the corner test no longer
     /// needs to guess the primary monitor with `hyprctl`.
@@ -51,7 +57,14 @@ impl ScreenCorners {
             zone: 8.0,
             active: None,
             hovered: None,
-            delay: Duration::from_millis(300),
+            // 300 ms was too eager: moving the pointer across the bottom-right
+            // corner on the way to something else fired `settings.toggle` and
+            // closed the settings panel mid-use. The corner now also requires
+            // the pointer to be STILL (see `last_move`), so a pass-through
+            // never triggers it.
+            delay: Duration::from_millis(600),
+            last_pos: None,
+            last_move: None,
             surface: (1920.0, 1080.0),
         }
     }
@@ -123,6 +136,16 @@ impl Module for ScreenCorners {
                 // The surface is full-screen, so its own size is the screen size.
                 let (w, h) = self.surface;
                 let corner = self.corner_at(x, y, w, h);
+                // Any movement resets the rest timer: a corner only fires when
+                // the pointer has been STILL inside it for `delay`.
+                let moved = self
+                    .last_pos
+                    .map(|(px, py)| (px - x).abs() > 0.5 || (py - y).abs() > 0.5)
+                    .unwrap_or(true);
+                if moved {
+                    self.last_pos = Some((x, y));
+                    self.last_move = Some(Instant::now());
+                }
                 if corner != self.hovered {
                     self.hovered = corner;
                     self.active = corner.map(|c| (c, Instant::now()));
@@ -141,7 +164,13 @@ impl Module for ScreenCorners {
             }
             ModuleEvent::Tick => {
                 if let Some((corner, since)) = self.active {
-                    if since.elapsed() >= self.delay {
+                    // Fire only when the pointer has been resting in the corner
+                    // for `delay`: a pass-through must not trigger the action.
+                    let resting = self
+                        .last_move
+                        .map(|t| t.elapsed() >= self.delay)
+                        .unwrap_or(false);
+                    if since.elapsed() >= self.delay && resting {
                         self.fire(corner);
                         self.active = None;
                     }

@@ -472,6 +472,13 @@ pub struct Settings {
     /// Rect of the panel card as drawn last frame: a press outside it closes
     /// the panel.
     panel_rect: Option<(f64, f64, f64, f64)>,
+    /// When the pointer first went outside the card. A press outside only
+    /// closes the panel once the pointer has been resting there for a moment,
+    /// so a stray press during a fast move does not kill the panel.
+    outside_since: Option<std::time::Instant>,
+    /// Last pointer position seen, so an external `settings.toggle` can be
+    /// ignored while the user is working inside the card.
+    last_pointer: (f64, f64),
 }
 
 impl Settings {
@@ -513,6 +520,8 @@ impl Settings {
             clock: maple_core::anim::Clock::new(),
             pressed: None,
             panel_rect: None,
+            outside_since: None,
+            last_pointer: (0.0, 0.0),
         }
     }
 
@@ -1446,14 +1455,48 @@ impl Module for Settings {
                 if b != 1 {
                     return Flow::Idle;
                 }
-                // A click outside the card closes the panel. The surface covers
-                // the whole output (it is a full-screen overlay), so the area
-                // around the card is ours to receive the press: without this
-                // the only way out was Escape.
+                // A click outside the card closes the panel — but only when it
+                // is a DELIBERATE click, not a stray one.
+                //
+                // The surface covers the whole output (it is a full-screen
+                // overlay), so the area around the card is ours to receive the
+                // press. Closing on the very first press outside made the panel
+                // feel like it "stopped responding": a fast click sequence
+                // (hover a row, click, move, click) can land one press a few
+                // pixels outside the card and the whole panel vanished mid-use.
+                //
+                // Two guards:
+                //   1. the press must be OUTSIDE the card by a margin, so a
+                //      click that grazes the edge still counts as inside;
+                //   2. the pointer must have been outside for a moment
+                //      (`outside_since`), so a press that arrives while the
+                //      pointer is still travelling across the card is ignored.
                 if let Some((rx, ry, rw, rh)) = self.panel_rect {
-                    let inside = x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+                    // The card is centred with a wide margin around it, and the
+                    // rail sits at its left edge. A click that lands a few
+                    // dozen pixels outside the card is almost always a miss
+                    // while aiming at a row, not a deliberate dismissal — the
+                    // panel used to vanish mid-use because of exactly that
+                    // (measured: a press at x=406 with the card starting at
+                    // x=440 closed the panel).
+                    //
+                    // So the "outside" band is generous (a full row height) and
+                    // the press must also be a DELIBERATE one: the pointer has
+                    // to have been resting outside for a moment.
+                    let margin = self.s(64.0);
+                    let inside = x >= rx - margin
+                        && x <= rx + rw + margin
+                        && y >= ry - margin
+                        && y <= ry + rh + margin;
                     if !inside {
-                        return Flow::Exit;
+                        let settled = self
+                            .outside_since
+                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                            .unwrap_or(false);
+                        if settled {
+                            return Flow::Exit;
+                        }
+                        return Flow::Idle;
                     }
                 }
                 if let Some(action) = self.hit(x, y) {
@@ -1876,6 +1919,23 @@ impl Module for Settings {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
+                // Remember where the pointer is: an external `settings.toggle`
+                // is ignored while the pointer is inside the card.
+                self.last_pointer = (x, y);
+                // Track how long the pointer has been outside the card, so a
+                // press outside only closes the panel when it is deliberate.
+                if let Some((rx, ry, rw, rh)) = self.panel_rect {
+                    let margin = self.s(64.0);
+                    let inside = x >= rx - margin
+                        && x <= rx + rw + margin
+                        && y >= ry - margin
+                        && y <= ry + rh + margin;
+                    if inside {
+                        self.outside_since = None;
+                    } else if self.outside_since.is_none() {
+                        self.outside_since = Some(std::time::Instant::now());
+                    }
+                }
                 if let Some(action) = self.dragging.clone() {
                     match action {
                         Action::PickerSv => {
@@ -1966,7 +2026,29 @@ impl Module for Settings {
                 }
                 Flow::Idle
             }
-            ModuleEvent::Bus(msg) if msg.topic == "settings.toggle" => Flow::Exit,
+            ModuleEvent::Bus(msg) if msg.topic == "settings.toggle" => {
+                // A `settings.toggle` from outside (the bottom-right corner, a
+                // keybind) must not kill the panel while the user is working
+                // inside it. The corner fires on a hover, so a pointer that
+                // merely crosses the corner closed the panel mid-use — which is
+                // what read as "the menu stopped responding".
+                //
+                // Only close when the pointer is NOT inside the card: if the
+                // user is interacting with the panel, an external toggle is
+                // ignored.
+                let inside = self
+                    .panel_rect
+                    .map(|(rx, ry, rw, rh)| {
+                        let (px, py) = self.last_pointer;
+                        px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
+                    })
+                    .unwrap_or(false);
+                if inside {
+                    Flow::Idle
+                } else {
+                    Flow::Exit
+                }
+            }
             ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
             _ => Flow::Idle,
         }
