@@ -2780,7 +2780,12 @@ impl Settings {
         cy
     }
 
-    /// Bluetooth: the radio and the paired devices.
+    /// Bluetooth: the radio and the devices it can see.
+    ///
+    /// Mirrors the WiFi page: a scan, then every device found with its signal
+    /// strength. It used to list only `devices Paired`, which is empty on a
+    /// machine with nothing paired yet — so the page looked broken next to
+    /// WiFi, which lists every network it can see.
     fn draw_bluetooth(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
         let net = super::netstate::state();
@@ -2792,12 +2797,18 @@ impl Settings {
             if net.bt_devices.is_empty() {
                 cy = self.draw_info(
                     cr, theme, x, cy, w,
-                    "Sin dispositivos emparejados. Usa «bluetoothctl scan on» para buscar.",
+                    "Sin dispositivos detectados. Acerca uno y vuelve a abrir esta página.",
                 );
             }
             for d in &net.bt_devices {
+                // Signal strength as a 0..100 percentage, the same scale the
+                // WiFi rows use: RSSI -100 dBm is 0 %, -40 dBm is 100 %.
+                let signal = d
+                    .rssi
+                    .map(|r| ((r + 100).clamp(0, 60) * 100 / 60) as u8)
+                    .unwrap_or(0);
                 cy = self.draw_net_row(
-                    cr, theme, x, cy, w, &d.name, 0, false, d.connected,
+                    cr, theme, x, cy, w, &d.name, signal, false, d.connected,
                     Action::ConnectBt(d.mac.clone()),
                 );
             }

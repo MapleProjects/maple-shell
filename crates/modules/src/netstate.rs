@@ -26,12 +26,17 @@ pub struct WifiNetwork {
     pub active: bool,
 }
 
-/// One paired Bluetooth device.
+/// One Bluetooth device the panel can show.
 #[derive(Debug, Clone, Default)]
 pub struct BtDevice {
     pub mac: String,
     pub name: String,
     pub connected: bool,
+    /// True when the device is already paired/bonded with this machine.
+    pub paired: bool,
+    /// Signal strength in dBm (negative; closer to 0 is stronger). `None` when
+    /// the device has not been seen in a scan.
+    pub rssi: Option<i32>,
 }
 
 /// Everything the network page needs, read in one go.
@@ -41,6 +46,8 @@ pub struct NetState {
     pub hotspot_on: bool,
     pub networks: Vec<WifiNetwork>,
     pub bt_on: bool,
+    /// True while a discovery is running, so the page can show a spinner.
+    pub bt_scanning: bool,
     pub bt_devices: Vec<BtDevice>,
     /// `tipo · estado · conexión` lines for the active-connections summary.
     pub active_connections: Vec<String>,
@@ -133,24 +140,75 @@ fn read_state() -> NetState {
     }
 
     // --- Bluetooth ---
+    //
+    // The page used to list only `devices Paired`, which is empty on a machine
+    // with nothing paired yet — so the Bluetooth page looked broken next to
+    // WiFi, which lists every network it can see. It now does what WiFi does:
+    // a discovery scan, then every device it found, with its signal strength.
     st.bt_on = run("bluetoothctl", &["show"]).contains("Powered: yes");
     if st.bt_on {
+        // A short discovery pass. `bluetoothctl --timeout N scan on` blocks for
+        // N seconds and prints the devices it saw; the scan is what makes
+        // unpaired devices appear at all.
+        let scan = run("bluetoothctl", &["--timeout", "4", "scan", "on"]);
+        st.bt_scanning = false;
+
         let connected = run("bluetoothctl", &["devices", "Connected"]);
         let paired = run("bluetoothctl", &["devices", "Paired"]);
-        for line in paired.lines() {
-            if st.bt_devices.len() >= 6 {
-                break;
-            }
+        let all = run("bluetoothctl", &["devices"]);
+
+        // Devices seen in the scan, then the paired ones, then the rest.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push = |line: &str, st: &mut NetState| {
             let mut it = line.splitn(3, ' ');
             let _ = it.next();
-            let Some(mac) = it.next() else { continue };
+            let Some(mac) = it.next() else { return };
             let name = it.next().unwrap_or(mac).to_string();
+            if !seen.insert(mac.to_string()) {
+                return;
+            }
+            if st.bt_devices.len() >= 12 {
+                return;
+            }
             st.bt_devices.push(BtDevice {
                 mac: mac.to_string(),
                 name,
                 connected: connected.contains(mac),
+                paired: paired.contains(mac),
+                rssi: None,
             });
+        };
+        for line in scan.lines() {
+            if line.starts_with("[NEW] Device ") {
+                push(line.trim_start_matches("[NEW] Device "), &mut st);
+            }
         }
+        for line in paired.lines() {
+            push(line, &mut st);
+        }
+        for line in all.lines() {
+            push(line, &mut st);
+        }
+
+        // Signal strength per device, so the list can be sorted like WiFi.
+        for d in st.bt_devices.iter_mut() {
+            let info = run("bluetoothctl", &["info", &d.mac]);
+            for line in info.lines() {
+                if let Some(rest) = line.trim().strip_prefix("RSSI:") {
+                    // `RSSI: 0xffffffa2 (-94)` -> -94
+                    if let Some(open) = rest.find('(') {
+                        let num = rest[open + 1..].trim_end_matches(')').trim();
+                        d.rssi = num.parse::<i32>().ok();
+                    }
+                }
+            }
+        }
+        // Strongest first, like the WiFi list.
+        st.bt_devices.sort_by(|a, b| {
+            b.rssi
+                .unwrap_or(i32::MIN)
+                .cmp(&a.rssi.unwrap_or(i32::MIN))
+        });
     }
 
     // --- Active connections summary ---
