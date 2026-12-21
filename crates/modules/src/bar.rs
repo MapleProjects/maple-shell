@@ -138,33 +138,28 @@ pub struct Bar {
     status_hits: Vec<(f64, f64, f64, f64)>,
     /// Rects of the tray icons: (x, y, w, h, service, path).
     tray_hits: Vec<(f64, f64, f64, f64, String, String)>,
-    /// Animated slot position of the active-workspace indicator. Slides from
-    /// the old workspace to the new one instead of jumping.
-    indicator_slot: f64,
-    /// Target slot the indicator is animating towards.
+    /// Slot the active-workspace indicator is heading to.
     indicator_target: f64,
-    /// Leading edge of the active indicator (fast follower, end4-pC's `idx1`).
-    ind_lead: f64,
-    /// Trailing edge of the active indicator (slow follower, end4-pC's `idx2`).
+    /// Leading edge of the active indicator (fast, end4-pC's `idx1`).
+    ind_lead: maple_core::anim::Anim,
+    /// Trailing edge of the active indicator (slow, end4-pC's `idx2`).
     /// The gap between lead and trail is what makes the pill stretch like a
     /// liquid while it travels between two slots.
-    ind_trail: f64,
+    ind_trail: maple_core::anim::Anim,
     /// Leading edge of the hover indicator.
-    hover_lead: f64,
+    hover_lead: maple_core::anim::Anim,
     /// Trailing edge of the hover indicator.
-    hover_trail: f64,
+    hover_trail: maple_core::anim::Anim,
     /// Hover overlay opacity 0..1 (end4-pC's StateLayer hover = 0.08).
-    hover_alpha: f64,
-    /// Target opacity for the hover overlay.
-    hover_alpha_target: f64,
+    hover_alpha: maple_core::anim::Anim,
     /// Output the pointer is currently over (empty = unknown). The hover
     /// overlay is painted only on that screen.
     pointer_output: String,
-    /// Last tick instant, so the smoothing is frame-rate independent.
-    last_tick: Option<std::time::Instant>,
+    /// Frame-rate independent clock for the animations above.
+    clock: maple_core::anim::Clock,
     /// Animated occupancy per visible slot (0..1). Drives the merged runs so
     /// they grow and shrink like a liquid instead of snapping.
-    occ: Vec<f64>,
+    occ: Vec<maple_core::anim::Anim>,
     /// When the pointer entered the resource zone. `Some` while hovering; the
     /// popup opens after a short dwell, like end4-pC's hover popups.
     resources_hover_since: Option<std::time::Instant>,
@@ -226,7 +221,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_slot: 0.0, indicator_target: 0.0, ind_lead: 0.0, ind_trail: 0.0, hover_lead: 0.0, hover_trail: 0.0, hover_alpha: 0.0, hover_alpha_target: 0.0, pointer_output: String::new(), last_tick: None, occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -250,54 +245,26 @@ impl Bar {
     /// Advance every animation by `dt` seconds. Returns true when something
     /// moved, so the caller knows it must repaint.
     ///
-    /// The follower is an exponential approach with a time constant, which is
-    /// the frame-rate independent equivalent of end4-pC's `NumberAnimation`
-    /// with `Easing.OutSine`: fast at the start, asymptotic at the end, and
-    /// identical at 60 and 120 Hz.
-    fn animate(&mut self, dt: f64) -> bool {
+    /// The motion lives in `maple_core::anim`: one engine for the whole shell.
+    /// The bar used to run its own exponential follower with a 0.0008 epsilon,
+    /// whose invisible tail kept it repainting at 60 fps for ~0.85 s after
+    /// every workspace change.
+    ///
+    /// end4-pC's `AnimatedTabIndexPair`: the leading edge travels in 100 ms and
+    /// the trailing edge in 300 ms. The gap between them is the stretch that
+    /// reads as a liquid while the pill travels between two slots.
+    fn animate(&mut self, dt: f32) -> bool {
         let mut dirty = false;
-        // end4-pC's AnimatedTabIndexPair: the leading edge travels in 100 ms,
-        // the trailing edge in 300 ms. The gap between them is the stretch.
-        let lead_tau = 0.10;
-        let trail_tau = 0.30;
-        let eps = 0.0008;
-
-        let follow = |value: &mut f64, target: f64, tau: f64| -> bool {
-            let diff = target - *value;
-            if diff.abs() <= eps {
-                if *value != target {
-                    *value = target;
-                    return true;
-                }
-                return false;
-            }
-            // 1 - exp(-dt/tau): exact solution of the exponential follower.
-            let k = 1.0 - (-dt / tau).exp();
-            *value += diff * k;
-            true
-        };
-
-        let target = self.indicator_target;
-        dirty |= follow(&mut self.ind_lead, target, lead_tau);
-        dirty |= follow(&mut self.ind_trail, target, trail_tau);
-        // The old single follower is kept in sync for anything that reads it.
-        self.indicator_slot = self.ind_trail;
-
-        // Hover indicator: follows the hovered slot, or the active one when the
-        // pointer is not over a workspace (end4-pC does exactly this).
-        let hover_target = self
-            .hovered
-            .filter(|i| *i < self.config.workspaces.shown.max(1) as usize)
-            .map(|i| i as f64)
-            .unwrap_or(target);
-        dirty |= follow(&mut self.hover_lead, hover_target, lead_tau);
-        dirty |= follow(&mut self.hover_trail, hover_target, trail_tau);
-        dirty |= follow(&mut self.hover_alpha, self.hover_alpha_target, 0.12);
+        dirty |= self.ind_lead.advance(dt);
+        dirty |= self.ind_trail.advance(dt);
+        dirty |= self.hover_lead.advance(dt);
+        dirty |= self.hover_trail.advance(dt);
+        dirty |= self.hover_alpha.advance(dt);
 
         // Occupancy per slot: 0 = empty, 1 = occupied. Drives the merged runs.
         let shown = self.config.workspaces.shown.max(1) as usize;
         if self.occ.len() != shown {
-            self.occ.resize(shown, 0.0);
+            self.occ.resize_with(shown, || maple_core::anim::Anim::new(0.0));
         }
         let group = ((self.state.active_workspace.max(1) - 1) / shown as i64) as i64;
         let first = group * shown as i64 + 1;
@@ -310,8 +277,11 @@ impl Bar {
                 .find(|w| w.id == id)
                 .map(|w| !w.classes.is_empty())
                 .unwrap_or(false);
-            let t = if occupied { 1.0 } else { 0.0 };
-            dirty |= follow(&mut self.occ[i], t, 0.16);
+            let target = if occupied { 1.0 } else { 0.0 };
+            if (self.occ[i].target() - target).abs() > f32::EPSILON {
+                self.occ[i].to(target, 160);
+            }
+            dirty |= self.occ[i].advance(dt);
         }
         dirty
     }
@@ -364,18 +334,17 @@ impl Module for Bar {
         let shown = self.config.workspaces.shown.max(1) as i64;
         let group = (ws - 1) / shown;
         let first = group * shown + 1;
-        self.indicator_slot = (ws - first).max(0) as f64;
-        self.indicator_target = self.indicator_slot;
+        let slot = (ws - first).max(0) as f32;
+        self.indicator_target = slot as f64;
         // Snap every animated value to its target: a freshly spawned bar must
         // not animate in from slot 0.
-        self.ind_lead = self.indicator_slot;
-        self.ind_trail = self.indicator_slot;
-        self.hover_lead = self.indicator_slot;
-        self.hover_trail = self.indicator_slot;
-        self.hover_alpha = 0.0;
-        self.hover_alpha_target = 0.0;
-        self.occ = vec![0.0; shown as usize];
-        self.last_tick = None;
+        self.ind_lead.snap(slot);
+        self.ind_trail.snap(slot);
+        self.hover_lead.snap(slot);
+        self.hover_trail.snap(slot);
+        self.hover_alpha.snap(0.0);
+        self.occ = vec![maple_core::anim::Anim::new(0.0); shown as usize];
+        self.clock.reset();
     }
 
     fn draw(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
@@ -507,7 +476,12 @@ impl Module for Bar {
             // out smoothly and adjacent runs merge without any seam.
             let mut runs: Vec<(f64, f64)> = Vec::new();
             for (i, _) in kinds.iter().enumerate() {
-                let o = self.occ.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let o = self
+                    .occ
+                    .get(i)
+                    .map(|a| a.value_f64())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
                 if o <= 0.001 {
                     continue;
                 }
@@ -548,8 +522,10 @@ impl Module for Bar {
             // liquid while the pill travels between two slots.
             let inset = theme.px(2.0);
             let thickness = (pill - inset * 2.0).max(1.0);
-            let lo = self.ind_lead.min(self.ind_trail);
-            let hi = self.ind_lead.max(self.ind_trail);
+            let lead = self.ind_lead.value_f64();
+            let trail = self.ind_trail.value_f64();
+            let lo = lead.min(trail);
+            let hi = lead.max(trail);
             let a_top = base_y + lo * slot_h + margin + inset;
             let a_len = (hi - lo) * slot_h + thickness;
             fill_rounded(
@@ -569,12 +545,15 @@ impl Module for Bar {
             // pointer is actually on gets it.
             let on_pointer_screen = self.pointer_output.is_empty()
                 || self.pointer_output == size.output_name();
-            if on_pointer_screen && self.hover_alpha > 0.002 {
-                let hlo = self.hover_lead.min(self.hover_trail);
-                let hhi = self.hover_lead.max(self.hover_trail);
+            let hover_alpha = self.hover_alpha.value_f64();
+            if on_pointer_screen && hover_alpha > 0.002 {
+                let hlead = self.hover_lead.value_f64();
+                let htrail = self.hover_trail.value_f64();
+                let hlo = hlead.min(htrail);
+                let hhi = hlead.max(htrail);
                 let h_top = base_y + hlo * slot_h + margin + inset;
                 let h_len = (hhi - hlo) * slot_h + thickness;
-                let tint = theme.colors.primary.with_alpha((0.08 * self.hover_alpha) as f32);
+                let tint = theme.colors.primary.with_alpha((0.08 * hover_alpha) as f32);
                 fill_rounded(
                     cr,
                     cx - thickness / 2.0,
@@ -1001,16 +980,10 @@ impl Module for Bar {
                     self.state.clock_date = current_date();
                     dirty = true;
                 }
-                // Advance every animation with a frame-rate independent
-                // exponential follower. `dt` is the real elapsed time, so the
-                // motion looks the same at 60 and 120 Hz.
-                let now = std::time::Instant::now();
-                let dt = self
-                    .last_tick
-                    .map(|t| now.duration_since(t).as_secs_f64())
-                    .unwrap_or(0.016)
-                    .clamp(0.0, 0.1);
-                self.last_tick = Some(now);
+                // Advance every animation with the shared engine. `dt` is the
+                // real elapsed time, so the motion looks the same at 60 and
+                // 120 Hz.
+                let dt = self.clock.tick();
                 if self.animate(dt) {
                     dirty = true;
                 }
@@ -1067,11 +1040,16 @@ impl Module for Bar {
                             for w in self.state.workspaces.iter_mut() {
                                 w.active = w.id == ws;
                             }
-                            // Animate the indicator towards the new slot.
+                            // Animate the indicator towards the new slot:
+                            // leading edge 100 ms, trailing edge 300 ms, so the
+                            // pill stretches while it travels.
                             let shown = self.config.workspaces.shown.max(1) as i64;
                             let group = ((ws.max(1) - 1) / shown) as i64;
                             let first = group * shown + 1;
-                            self.indicator_target = (ws - first).max(0) as f64;
+                            let slot = (ws - first).max(0) as f32;
+                            self.indicator_target = slot as f64;
+                            self.ind_lead.to(slot, 100);
+                            self.ind_trail.to(slot, 300);
                         }
                     }
                     Flow::Redraw
@@ -1347,7 +1325,14 @@ impl Module for Bar {
                     self.hovered = idx;
                     // The hover overlay fades in over a workspace and out when
                     // the pointer leaves it, like end4-pC's StateLayer.
-                    self.hover_alpha_target = if idx.is_some() { 1.0 } else { 0.0 };
+                    self.hover_alpha.to(if idx.is_some() { 1.0 } else { 0.0 }, 120);
+                    // The hover pill follows the pointer with the same
+                    // lead/trail pair as the active indicator.
+                    if let Some(i) = idx {
+                        let slot = i as f32;
+                        self.hover_lead.to(slot, 100);
+                        self.hover_trail.to(slot, 300);
+                    }
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -1356,7 +1341,7 @@ impl Module for Bar {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
-                    self.hover_alpha_target = 0.0;
+                    self.hover_alpha.to(0.0, 120);
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -1474,15 +1459,16 @@ mod tests {
     fn indicator_stretches_while_travelling() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.ind_lead = 0.0;
-        bar.ind_trail = 0.0;
-        bar.indicator_target = 3.0;
+        bar.ind_lead.snap(0.0);
+        bar.ind_trail.snap(0.0);
+        bar.ind_lead.to(3.0, 100);
+        bar.ind_trail.to(3.0, 300);
 
         // Halfway through the motion the two edges must be apart.
-        let mut max_gap: f64 = 0.0;
+        let mut max_gap: f32 = 0.0;
         for _ in 0..20 {
             bar.animate(0.016);
-            max_gap = max_gap.max((bar.ind_lead - bar.ind_trail).abs());
+            max_gap = max_gap.max((bar.ind_lead.value() - bar.ind_trail.value()).abs());
         }
         assert!(
             max_gap > 0.5,
@@ -1493,8 +1479,16 @@ mod tests {
         for _ in 0..400 {
             bar.animate(0.016);
         }
-        assert!((bar.ind_lead - 3.0).abs() < 0.01, "lead did not settle: {}", bar.ind_lead);
-        assert!((bar.ind_trail - 3.0).abs() < 0.01, "trail did not settle: {}", bar.ind_trail);
+        assert!(
+            (bar.ind_lead.value() - 3.0).abs() < 0.01,
+            "lead did not settle: {}",
+            bar.ind_lead.value()
+        );
+        assert!(
+            (bar.ind_trail.value() - 3.0).abs() < 0.01,
+            "trail did not settle: {}",
+            bar.ind_trail.value()
+        );
     }
 
     /// The motion must be frame-rate independent: 60 steps of 16 ms and 120
@@ -1503,33 +1497,35 @@ mod tests {
     fn animation_is_frame_rate_independent() {
         let mut a = Bar::new();
         a.config.workspaces.shown = 5;
-        a.ind_lead = 0.0;
-        a.ind_trail = 0.0;
-        a.indicator_target = 2.0;
+        a.ind_lead.snap(0.0);
+        a.ind_trail.snap(0.0);
+        a.ind_lead.to(2.0, 100);
+        a.ind_trail.to(2.0, 300);
         for _ in 0..60 {
             a.animate(0.016);
         }
 
         let mut b = Bar::new();
         b.config.workspaces.shown = 5;
-        b.ind_lead = 0.0;
-        b.ind_trail = 0.0;
-        b.indicator_target = 2.0;
+        b.ind_lead.snap(0.0);
+        b.ind_trail.snap(0.0);
+        b.ind_lead.to(2.0, 100);
+        b.ind_trail.to(2.0, 300);
         for _ in 0..120 {
             b.animate(0.008);
         }
 
         assert!(
-            (a.ind_lead - b.ind_lead).abs() < 0.02,
+            (a.ind_lead.value() - b.ind_lead.value()).abs() < 0.02,
             "60 Hz and 120 Hz diverged: {} vs {}",
-            a.ind_lead,
-            b.ind_lead
+            a.ind_lead.value(),
+            b.ind_lead.value()
         );
         assert!(
-            (a.ind_trail - b.ind_trail).abs() < 0.02,
+            (a.ind_trail.value() - b.ind_trail.value()).abs() < 0.02,
             "60 Hz and 120 Hz diverged: {} vs {}",
-            a.ind_trail,
-            b.ind_trail
+            a.ind_trail.value(),
+            b.ind_trail.value()
         );
     }
 
@@ -1538,15 +1534,19 @@ mod tests {
     fn hover_overlay_fades() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.hover_alpha = 0.0;
-        bar.hover_alpha_target = 1.0;
+        bar.hover_alpha.snap(0.0);
+        bar.hover_alpha.to(1.0, 120);
         bar.animate(0.016);
-        let mid = bar.hover_alpha;
+        let mid = bar.hover_alpha.value();
         assert!(mid > 0.0 && mid < 1.0, "hover must fade in, got {mid}");
         for _ in 0..200 {
             bar.animate(0.016);
         }
-        assert!((bar.hover_alpha - 1.0).abs() < 0.01, "hover did not reach 1: {}", bar.hover_alpha);
+        assert!(
+            (bar.hover_alpha.value() - 1.0).abs() < 0.01,
+            "hover did not reach 1: {}",
+            bar.hover_alpha.value()
+        );
     }
 
     /// Occupancy drives the merged runs, so it must interpolate too.
@@ -1554,7 +1554,7 @@ mod tests {
     fn occupancy_interpolates() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.occ = vec![0.0; 5];
+        bar.occ = vec![maple_core::anim::Anim::new(0.0); 5];
         bar.state.workspaces = vec![Workspace {
             id: 1,
             name: "1".into(),
@@ -1565,12 +1565,16 @@ mod tests {
             dominant_title: None,
         }];
         bar.animate(0.016);
-        let mid = bar.occ[0];
+        let mid = bar.occ[0].value();
         assert!(mid > 0.0 && mid < 1.0, "occupancy must interpolate, got {mid}");
         for _ in 0..200 {
             bar.animate(0.016);
         }
-        assert!((bar.occ[0] - 1.0).abs() < 0.01, "occupancy did not settle: {}", bar.occ[0]);
+        assert!(
+            (bar.occ[0].value() - 1.0).abs() < 0.01,
+            "occupancy did not settle: {}",
+            bar.occ[0].value()
+        );
     }
 
     /// A fullscreen window hides the bar ONLY on its own monitor.

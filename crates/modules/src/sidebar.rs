@@ -25,7 +25,11 @@ pub fn spec() -> maple_core::Spec {
     .exclusive_zone(-1)
     // Leave room for the right-side dock so the dock stays clickable.
     .margin(0, DOCK_RESERVE, 0, 0)
-    .tick(std::time::Duration::from_secs(1))
+    // 16 ms tick: the slide-in animation is driven by the shared engine, so
+    // the module has to be woken at frame rate while it runs. The tick handler
+    // returns Flow::Idle once the animation settles, so an idle sidebar costs
+    // nothing.
+    .tick(std::time::Duration::from_millis(16))
     .topics(&["audio.", "network.", "bluetooth.", "battery.", "notifications.", "sidebar.", "theme.", "hyprland.fullscreen"])
 }
 
@@ -142,8 +146,10 @@ pub struct Sidebar {
     hovered: Option<usize>,
     /// Rects of the quick toggles recorded during draw.
     toggle_rects: Vec<(f64, f64, f64, f64)>,
-    /// Slide-in progress 0..1.
-    anim: f32,
+    /// Slide-in progress 0..1, driven by the shared animation engine.
+    anim: maple_core::anim::Anim,
+    /// Frame-rate independent clock for the animation above.
+    clock: maple_core::anim::Clock,
 }
 
 /// A notification as stored by the notifications module.
@@ -191,7 +197,8 @@ impl Sidebar {
             notifications: load_notifications(),
             hovered: None,
             toggle_rects: Vec::new(),
-            anim: 1.0,
+            anim: maple_core::anim::Anim::new(1.0),
+            clock: maple_core::anim::Clock::new(),
             bt_hits: Vec::new(),
             wifi_hits: Vec::new(),
             expanded: None,
@@ -231,9 +238,9 @@ impl Module for Sidebar {
         let theme = &theme.for_component("sidebar");
         self.hits.clear();
         // Slide-in from the right edge while the animation runs.
-        if self.anim < 1.0 {
-            let eased = maple_theme::Animation::ease_out(self.anim);
-            let offset = (1.0 - eased as f64) * size.width as f64;
+        let anim = self.anim.value_f64();
+        if anim < 0.999 {
+            let offset = (1.0 - anim) * size.width as f64;
             cr.translate(offset, 0.0);
         }
         self.toggle_rects.clear();
@@ -250,6 +257,18 @@ impl Module for Sidebar {
         // otherwise) and we apply it on top of the base colour.
         let effective_t = theme.transparency_for("sidebar").clamp(0.0, 1.0);
         let bg = theme.colors.layer0_base.with_alpha(1.0 - effective_t);
+        // Same shadow and edge as the settings panel: one visual language for
+        // every floating surface of the shell.
+        maple_core::render::paint_shadow(
+            cr,
+            theme,
+            margin,
+            margin,
+            w - margin * 2.0,
+            h - margin * 2.0,
+            radius,
+            theme.px(14.0),
+        );
         fill_rounded(
             cr,
             margin,
@@ -258,6 +277,15 @@ impl Module for Sidebar {
             h - margin * 2.0,
             radius,
             bg,
+        );
+        maple_core::render::paint_card_border(
+            cr,
+            theme,
+            margin,
+            margin,
+            w - margin * 2.0,
+            h - margin * 2.0,
+            radius,
         );
 
         let pad = 10.0;
@@ -980,9 +1008,24 @@ impl Module for Sidebar {
                 }
                 Flow::Idle
             }
-            ModuleEvent::AnimTick(t) => {
-                self.anim = t;
+            ModuleEvent::AnimTick(_) => {
+                // The runtime emits AnimTick for the surface fade-in. The
+                // sidebar's own slide-in is driven by the shared engine on the
+                // tick below, so this only has to make sure it is running.
+                if !self.anim.is_running() {
+                    let ms = self.theme.animation.medium_ms.max(120);
+                    self.anim.snap(0.0);
+                    self.anim.to(1.0, ms);
+                }
                 Flow::Redraw
+            }
+            ModuleEvent::Tick => {
+                let dt = self.clock.tick();
+                if self.anim.advance(dt) {
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
+                }
             }
             // Clicking anywhere else takes keyboard focus away: close, like a
             // popup. This is the safe way to implement "click outside" — a

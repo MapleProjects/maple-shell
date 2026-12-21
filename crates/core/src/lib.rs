@@ -5,6 +5,7 @@
 //! runtime handles buffer allocation, damage tracking, output scale, keyboard
 //! and pointer events, and re-renders only when the module marks itself dirty.
 
+pub mod anim;
 pub mod appicon;
 pub mod render;
 
@@ -405,6 +406,15 @@ impl LayerApp {
         // Optional periodic tick.
         if let Some(interval) = spec.tick {
             let timer = Timer::from_duration(interval);
+            // Absolute deadline for the next tick.
+            //
+            // `TimeoutAction::ToDuration(interval)` reschedules from the moment
+            // the callback RETURNS, which already includes the draw the module
+            // did inside it. With a 16 ms tick and a 5 ms draw the real period
+            // became 21 ms, so every animation ran at ~48 fps instead of 60 and
+            // the motion read as stuttering. Scheduling against an absolute
+            // instant keeps the average period at `interval`.
+            let mut next_deadline = std::time::Instant::now() + interval;
             loop_handle
                 .insert_source(timer, move |_, _, app: &mut LayerApp| {
                     // Advance the fade-in animation while it is running.
@@ -423,7 +433,17 @@ impl LayerApp {
                     }
                     let flow = app.module.event(ModuleEvent::Tick, &app.theme);
                     app.apply_flow(flow);
-                    TimeoutAction::ToDuration(interval)
+
+                    // Absolute deadline: keep the average cadence even when a
+                    // frame took longer than the interval. If we fell more than
+                    // a full interval behind, resync instead of firing a burst
+                    // of catch-up frames.
+                    let now = std::time::Instant::now();
+                    next_deadline += interval;
+                    if next_deadline <= now {
+                        next_deadline = now + interval;
+                    }
+                    TimeoutAction::ToInstant(next_deadline)
                 })
                 .map_err(|e| anyhow::anyhow!("insert tick source: {e:?}"))?;
         }

@@ -217,7 +217,10 @@ impl Module for MediaControls {
             // content transparency verbatim.
             let base = theme.colors.layer2;
             let bg = base.with_alpha((base.a * alpha as f32).max(0.92 * alpha as f32));
+            // Same shadow and edge as every other floating surface.
+            maple_core::render::paint_shadow(cr, theme, 0.0, 0.0, w, h, radius, theme.px(8.0));
             fill_rounded(cr, 0.0, 0.0, w, h, radius, bg);
+            maple_core::render::paint_card_border(cr, theme, 0.0, 0.0, w, h, radius);
 
             let art_size = h - theme.px(16.0);
             let art_x = theme.px(8.0);

@@ -111,7 +111,63 @@ pub fn draw_text(
 }
 
 /// Measure text without drawing.
+///
+/// Cached: this is called on every icon of every frame (twice per icon — once
+/// here and once inside `draw_icon`), and each call used to build a fresh cairo
+/// surface, pango layout and font description. On the settings panel that was
+/// ~80 layout creations per frame and the single biggest cost of `draw()`,
+/// enough to push the 16 ms frame budget over and make every animation stutter.
+/// Text metrics only change with the string, the family, the size and the
+/// weight, so a small process-wide map is exact.
 pub fn measure_text(text: &str, font_family: &str, px_size: f64, weight: pango::Weight) -> (f64, f64) {
+    type Key = (String, String, u32, u32);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, (f64, f64)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    // `px_size` is compared at 1/100 px resolution: two frames with the same
+    // layout produce the same key, and a scale drag still gets a new entry.
+    let key: Key = (
+        text.to_string(),
+        font_family.to_string(),
+        (px_size * 100.0).round() as u32,
+        weight_key(weight),
+    );
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return *hit;
+        }
+    }
+    let size = measure_text_uncached(text, font_family, px_size, weight);
+    if let Ok(mut guard) = cache.lock() {
+        // Keep the map bounded: a scale drag produces one entry per step.
+        if guard.len() > 4096 {
+            guard.clear();
+        }
+        guard.insert(key, size);
+    }
+    size
+}
+
+/// Stable numeric key for a pango weight, for the metrics cache.
+fn weight_key(w: pango::Weight) -> u32 {
+    match w {
+        pango::Weight::Thin => 100,
+        pango::Weight::Ultralight => 200,
+        pango::Weight::Light => 300,
+        pango::Weight::Semilight => 350,
+        pango::Weight::Book => 380,
+        pango::Weight::Normal => 400,
+        pango::Weight::Medium => 500,
+        pango::Weight::Semibold => 600,
+        pango::Weight::Bold => 700,
+        pango::Weight::Ultrabold => 800,
+        pango::Weight::Heavy => 900,
+        pango::Weight::Ultraheavy => 1000,
+        _ => 400,
+    }
+}
+
+fn measure_text_uncached(text: &str, font_family: &str, px_size: f64, weight: pango::Weight) -> (f64, f64) {
     let layout = pangocairo::functions::create_layout(&Context::new(&pangocairo::cairo::ImageSurface::create(
         pangocairo::cairo::Format::ARgb32,
         1,
@@ -184,6 +240,68 @@ pub fn paint_divider(cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, h: f64
     fill_rounded(cr, x, y, w, h, h * 0.5, theme.colors.outline_variant);
 }
 
+/// Paint a soft drop shadow around a rounded card.
+///
+/// Painted as ROUNDED-RECT STROKES, not as filled rects. Three filled shadow
+/// rects around a 1040x950 panel cover ~3.2 million pixels of software alpha
+/// blending per frame, which cost 2-5 ms of the 16 ms frame budget and was the
+/// single biggest reason the panel's animations stuttered. A stroke of
+/// thickness `spread` only paints the band around the card — ~150k pixels —
+/// and reads exactly the same: a halo outside the card, which the card itself
+/// covers anyway.
+///
+/// This lives here, not in a module, so every surface of the shell casts the
+/// same shadow. Before, the shadow was inline in the settings panel and no
+/// other module had one, which is why the shell looked like a collection of
+/// unrelated pieces.
+///
+/// `spread` is the total halo width in pixels; the shadow is drawn as three
+/// concentric bands at 1/3, 2/3 and 3/3 of it, each fainter than the last.
+pub fn paint_shadow(cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, h: f64, radius: f64, spread: f64) {
+    if spread <= 0.0 {
+        return;
+    }
+    let shadow = theme.colors.shadow;
+    // Three bands, outermost faintest. The offsets are fractions of `spread`
+    // so the halo scales with the UI scale like everything else.
+    for (i, frac) in [1.0_f64, 0.66, 0.33].iter().enumerate() {
+        let band = spread * frac;
+        let alpha = 0.05 + 0.03 * i as f32;
+        // The stroke is centred on the path, so the path is inset by half the
+        // line width: the band then starts exactly at the card edge.
+        stroke_rounded(
+            cr,
+            x - band / 2.0,
+            y - band / 2.0 + spread * 0.16,
+            w + band,
+            h + band,
+            radius + band / 2.0,
+            band,
+            shadow.with_alpha(alpha),
+        );
+    }
+}
+
+/// Paint the hairline border of an elevated card.
+///
+/// Two strokes: the outer one uses the theme's border token, the inner one a
+/// faint `outline_variant` inset by half a pixel. Together they read as a light
+/// source above the card, the same trick Material 3 uses for elevated
+/// surfaces. Shared so every card in the shell has the same edge.
+pub fn paint_card_border(cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    stroke_rounded(cr, x, y, w, h, radius, 1.0, theme.colors.layer0_border);
+    stroke_rounded(
+        cr,
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        h - 1.0,
+        (radius - 0.5).max(0.0),
+        1.0,
+        theme.colors.outline_variant.with_alpha(0.35),
+    );
+}
+
 /// Draw a Material Symbols icon by ligature name, centered in the given box.
 /// Returns the drawn size.
 pub fn draw_icon(
@@ -196,20 +314,18 @@ pub fn draw_icon(
     cx: f64,
     cy: f64,
 ) -> f64 {
-    let (w, h) = measure_text(name, &theme.fonts.family.icon_material, size, pango::Weight::Normal);
-    draw_text(
-        cr,
-        name,
-        &theme.fonts.family.icon_material,
-        size,
-        pango::Weight::Normal,
-        color,
-        alpha,
-        cx - w / 2.0,
-        cy - h / 2.0,
-        None,
-        false,
-    );
+    // Draw through one layout instead of measuring and then drawing: the two
+    // calls built two pango layouts for every icon of every frame.
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut desc = FontDescription::from_string(&theme.fonts.family.icon_material);
+    desc.set_absolute_size(size * pango::SCALE as f64);
+    desc.set_weight(pango::Weight::Normal);
+    layout.set_font_description(Some(&desc));
+    layout.set_text(name);
+    let (w, h) = layout.pixel_size();
+    cr.move_to(cx - w as f64 / 2.0, cy - h as f64 / 2.0);
+    set_color(cr, color, alpha);
+    pangocairo::functions::show_layout(cr, &layout);
     size
 }
 

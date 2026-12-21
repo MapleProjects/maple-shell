@@ -357,10 +357,15 @@ impl Module for Notifications {
             };
 
             // Slide-in from the right while the bubble is fresh.
+            //
+            // The duration comes from the theme's `medium_ms` and the easing
+            // from the shared engine, so a notification slides in with the same
+            // timing as every other surface of the shell. It used to hardcode
+            // `dur = 0.25` here, which ignored the Animaciones page entirely.
             let age = group.items[0].shown_at.elapsed().as_secs_f32();
-            let dur = 0.25_f32;
+            let dur = (theme.animation.medium_ms.max(120) as f32) / 1000.0;
             let t = (age / dur).clamp(0.0, 1.0);
-            let eased = maple_theme::Animation::ease_out(t);
+            let eased = maple_core::anim::Easing::Out.apply(t);
             let slide = (1.0 - eased) * 40.0;
 
             // Background: urgency tint when enabled.
@@ -373,7 +378,10 @@ impl Module for Notifications {
             // drawn at `margin + slide` while the icon and text stayed at
             // `margin`, so during the slide-in the icon hung outside the body.
             let card_x = margin + slide as f64;
+            // Same shadow and edge as every other floating surface.
+            maple_core::render::paint_shadow(cr, theme, card_x, y, card_w, card_h, radius, theme.px(10.0));
             fill_rounded(cr, card_x, y, card_w, card_h, radius, bg);
+            maple_core::render::paint_card_border(cr, theme, card_x, y, card_w, card_h, radius);
 
             // Accent bar by urgency.
             let accent = match n.urgency {

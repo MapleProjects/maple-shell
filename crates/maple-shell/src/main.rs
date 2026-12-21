@@ -89,6 +89,15 @@ fn print_help() {
 fn run_module(name: &str) -> Result<()> {
     let cfg = Config::load()?;
     let theme = cfg.theme();
+    // On-demand modules (opened from a `toggle-*` binding) must never run
+    // twice: two settings panels stacked on each other is a bug. The lock is
+    // held for the whole lifetime of the process and released on exit; a new
+    // instance takes over by terminating the previous one.
+    let _module_lock = if is_on_demand(name) {
+        Some(acquire_module_lock(name)?)
+    } else {
+        None
+    };
     match name {
         "bar" => LayerApp::run(maple_modules::bar::spec(), Box::new(maple_modules::bar::Bar::new()), theme),
         "dock" => LayerApp::run(maple_modules::dock::spec(), Box::new(maple_modules::dock::Dock::new()), theme),
@@ -168,8 +177,72 @@ fn run_module(name: &str) -> Result<()> {
 /// Find a running module process by scanning `/proc/<pid>/cmdline` for
 /// `<exe> <name>`. This catches modules spawned by the supervisor, which do
 /// not write a pidfile.
-fn find_module_pid(name: &str) -> Option<i32> {
-    let entries = std::fs::read_dir("/proc").ok()?;
+/// Modules opened on demand from a `toggle-*` binding. They get a
+/// single-instance lock; the resident ones spawned by the supervisor do not.
+fn is_on_demand(name: &str) -> bool {
+    matches!(name, "settings" | "wifi" | "session" | "sidebar" | "resources")
+}
+
+/// Take the per-module single-instance lock, taking over from a previous
+/// instance.
+///
+/// The `toggle-*` path used to kill only the pid in the pidfile, so a second
+/// instance that had been started another way (a manual `maple-shell settings`,
+/// a crash of the supervisor that respawned the module…) stayed alive and  the
+/// next toggle left both on screen. The lock makes the invariant absolute:
+/// exactly one process holds `<name>.lock`, and a new one closes the old one.
+fn acquire_module_lock(name: &str) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    let dir = base.join("maple-shell");
+    std::fs::create_dir_all(&dir)?;
+    let lock_path = dir.join(format!("{name}.lock"));
+    let pidfile = dir.join(format!("{name}.pid"));
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+
+    let mut locked =
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !locked {
+        // Another instance is alive: close it and take its place.
+        if let Ok(text) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+        // Also sweep every other instance by command line: the pidfile may be
+        // stale (it only stores the last process that wrote it).
+        for pid in find_module_pids(name) {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        // The lock is released when the holder exits; give it a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while !locked && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            locked =
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        }
+        if !locked {
+            anyhow::bail!("otra instancia de {name} sigue viva");
+        }
+    }
+    let _ = std::fs::write(&pidfile, std::process::id().to_string());
+    Ok(file)
+}
+
+/// Every running module process matching `<exe> <name>`.
+fn find_module_pids(name: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let Some(pid) = fname.to_str().and_then(|s| s.parse::<i32>().ok()) else {
@@ -186,12 +259,11 @@ fn find_module_pid(name: &str) -> Option<i32> {
             .filter_map(|s| std::str::from_utf8(s).ok())
             .filter(|s| !s.is_empty())
             .collect();
-        // Expect: ["/path/maple-shell", "<name>"]
         if args.len() == 2 && args[1] == name && args[0].ends_with("maple-shell") {
-            return Some(pid);
+            out.push(pid);
         }
     }
-    None
+    out
 }
 
 fn toggle_module(name: &str) -> Result<()> {
@@ -200,22 +272,24 @@ fn toggle_module(name: &str) -> Result<()> {
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
     let pidfile = base.join(format!("maple-shell/{name}.pid"));
 
-    // 1) pidfile (on-demand modules write one).
+    // 1) Sweep EVERY instance, not just the one the pidfile points to. A stale
+    //    pidfile (the last process to write it may have died) used to leave a
+    //    second panel on screen, so the next toggle opened yet another one.
+    let mut killed = false;
     if let Ok(text) = std::fs::read_to_string(&pidfile) {
         if let Ok(pid) = text.trim().parse::<i32>() {
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            if alive {
+            if unsafe { libc::kill(pid, 0) } == 0 {
                 unsafe { libc::kill(pid, libc::SIGTERM) };
-                let _ = std::fs::remove_file(&pidfile);
-                return Ok(());
+                killed = true;
             }
         }
-        let _ = std::fs::remove_file(&pidfile);
     }
-
-    // 2) Scan /proc: catches supervisor-spawned modules (media, corners, ...).
-    if let Some(pid) = find_module_pid(name) {
+    for pid in find_module_pids(name) {
         unsafe { libc::kill(pid, libc::SIGTERM) };
+        killed = true;
+    }
+    if killed {
+        let _ = std::fs::remove_file(&pidfile);
         return Ok(());
     }
 

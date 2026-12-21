@@ -11,6 +11,8 @@ pub mod resources;
 pub mod corners;
 pub mod background;
 pub mod display;
+pub mod netstate;
+pub mod sysprobe;
 pub mod dock;
 pub mod lock;
 pub mod media;

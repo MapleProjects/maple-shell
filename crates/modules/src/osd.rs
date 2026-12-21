@@ -14,6 +14,8 @@ pub struct Osd {
     label: String,
     value: f64,
     visible: bool,
+    /// When the OSD was last shown, so it can hide itself.
+    shown_at: Option<std::time::Instant>,
 }
 
 impl Osd {
@@ -21,9 +23,18 @@ impl Osd {
         let config = maple_config::Config::load()
             .map(|c| c.modules.osd)
             .unwrap_or_default();
-        Osd { config, label: String::new(), value: 0.0, visible: false }
+        Osd {
+            config,
+            label: String::new(),
+            value: 0.0,
+            visible: false,
+            shown_at: None,
+        }
     }
 }
+
+/// How long the OSD stays on screen after the last change.
+const OSD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
 
 
 /// Static surface description for this module.
@@ -33,6 +44,10 @@ pub fn spec() -> maple_core::Spec {
         .size(w, h)
         .keyboard(KeyboardInteractivity::None)
         .exclusive_zone(-1)
+        // 100 ms tick: the OSD hides itself after OSD_TIMEOUT. Without a tick
+        // nothing ever published `osd.hide`, so the bar stayed on screen
+        // forever after the first volume key press.
+        .tick(std::time::Duration::from_millis(100))
         // Without this the OSD never repaints when the theme changes.
         .topics(&["theme.", "osd."]);
     if let Some(d) = None {
@@ -95,11 +110,27 @@ impl Module for Osd {
                 self.label = msg.payload["label"].as_str().unwrap_or("").to_string();
                 self.value = msg.payload["value"].as_f64().unwrap_or(0.0);
                 self.visible = true;
+                // Restart the hide timer: a repeating volume key keeps the OSD
+                // up while it is being pressed.
+                self.shown_at = Some(std::time::Instant::now());
                 Flow::Redraw
             }
             ModuleEvent::Bus(msg) if msg.topic == "osd.hide" => {
                 self.visible = false;
+                self.shown_at = None;
                 Flow::Redraw
+            }
+            ModuleEvent::Tick => {
+                if self.visible {
+                    if let Some(t) = self.shown_at {
+                        if t.elapsed() >= OSD_TIMEOUT {
+                            self.visible = false;
+                            self.shown_at = None;
+                            return Flow::Redraw;
+                        }
+                    }
+                }
+                Flow::Idle
             }
             ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
             _ => Flow::Idle,

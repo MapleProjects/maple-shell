@@ -407,19 +407,17 @@ pub struct Settings {
     /// When the monitor list was last read, so the page does not fork
     /// `hyprctl` on every frame.
     monitors_at: Option<std::time::Instant>,
-    /// Hover fade 0..1 for the element under the pointer. Driven by the tick
-    /// with the same exponential follower the bar uses, so the highlight
-    /// eases in and out instead of snapping.
-    hover_alpha: f64,
-    /// Target for `hover_alpha`.
-    hover_alpha_target: f64,
-    /// Last tick instant, for frame-rate independent smoothing.
-    last_tick: Option<std::time::Instant>,
-    /// Page transition progress 0..1: 0 = the new page just started sliding
-    /// in, 1 = settled. Reset on every page/category change.
-    page_anim: f64,
-    /// Press feedback 0..1: a quick pulse on the element that was clicked.
-    press_alpha: f64,
+    /// Hover wash 0..1 for the element under the pointer. Driven by the shared
+    /// animation engine in `maple_core::anim`, so the panel and the bar move
+    /// with the same timing and the same easing.
+    hover: maple_core::anim::Anim,
+    /// Page transition 0..1: 0 = the new page just started sliding in,
+    /// 1 = settled. Reset on every page/category change.
+    page_anim: maple_core::anim::Anim,
+    /// Press pulse 1..0: a quick flash on the element that was clicked.
+    press: maple_core::anim::Anim,
+    /// Frame-rate independent clock for the animations above.
+    clock: maple_core::anim::Clock,
     /// Action that was pressed, so the pulse is painted on the right control.
     pressed: Option<Action>,
     /// Rect of the panel card as drawn last frame: a press outside it closes
@@ -460,11 +458,10 @@ impl Settings {
             monitors: Vec::new(),
             selected_monitor: 0,
             monitors_at: None,
-            hover_alpha: 0.0,
-            hover_alpha_target: 0.0,
-            last_tick: None,
-            page_anim: 1.0,
-            press_alpha: 0.0,
+            hover: maple_core::anim::Anim::new(0.0),
+            page_anim: maple_core::anim::Anim::new(1.0),
+            press: maple_core::anim::Anim::new(0.0),
+            clock: maple_core::anim::Clock::new(),
             pressed: None,
             panel_rect: None,
         }
@@ -650,35 +647,16 @@ impl Settings {
     ///
     /// Same exponential follower the bar uses: frame-rate independent, fast at
     /// the start and asymptotic at the end, so the motion reads the same at 60
-    /// and 120 Hz.
-    fn animate(&mut self, dt: f64) -> bool {
+    /// Advance every animation by `dt` seconds. Returns true when something
+    /// moved, so the caller knows it must repaint.
+    ///
+    /// The motion itself lives in `maple_core::anim`: one engine for the whole
+    /// shell, so the panel, the bar and the sidebar cannot drift apart.
+    fn animate(&mut self, dt: f32) -> bool {
         let mut dirty = false;
-        let eps = 0.0008;
-        let follow = |value: &mut f64, target: f64, tau: f64| -> bool {
-            let diff = target - *value;
-            if diff.abs() <= eps {
-                if *value != target {
-                    *value = target;
-                    return true;
-                }
-                return false;
-            }
-            let k = 1.0 - (-dt / tau).exp();
-            *value += diff * k;
-            true
-        };
-        // Hover highlight: 120 ms in, 200 ms out (leaving should feel lighter
-        // than entering, like Material's state layer).
-        let hover_tau = if self.hover_alpha_target > self.hover_alpha {
-            0.12
-        } else {
-            0.20
-        };
-        dirty |= follow(&mut self.hover_alpha, self.hover_alpha_target, hover_tau);
-        // Page transition: 220 ms slide + fade.
-        dirty |= follow(&mut self.page_anim, 1.0, 0.22);
-        // Press pulse: decays back to 0 on its own.
-        dirty |= follow(&mut self.press_alpha, 0.0, 0.18);
+        dirty |= self.hover.advance(dt);
+        dirty |= self.page_anim.advance(dt);
+        dirty |= self.press.advance(dt);
         dirty
     }
 
@@ -712,13 +690,13 @@ impl Settings {
 
     /// Animated hover amount 0..1 for one control.
     ///
-    /// Returns the eased `hover_alpha` when the control is the one under the
+    /// Returns the eased hover value when the control is the one under the
     /// pointer, and 0 otherwise. Painting the highlight with this instead of a
     /// boolean is what makes the hover fade in and out like the bar's state
     /// layer instead of snapping on and off.
     fn hover_for(&self, action: &Action) -> f64 {
         if self.hovered.as_ref() == Some(action) {
-            self.hover_alpha
+            self.hover.value_f64()
         } else {
             0.0
         }
@@ -727,7 +705,7 @@ impl Settings {
     /// Press pulse 0..1 for one control: 1 right after the click, decaying to 0.
     fn press_for(&self, action: &Action) -> f64 {
         if self.pressed.as_ref() == Some(action) {
-            self.press_alpha
+            self.press.value_f64()
         } else {
             0.0
         }
@@ -735,7 +713,9 @@ impl Settings {
 
     /// Start the page transition: the new content slides in from the right.
     fn start_page_anim(&mut self) {
-        self.page_anim = 0.0;
+        let ms = self.theme.animation.medium_ms.max(120);
+        self.page_anim.snap(0.0);
+        self.page_anim.to(1.0, ms);
     }
 
     /// Apply one monitor's settings live and persist them.
@@ -833,6 +813,10 @@ impl Module for Settings {
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
         self.theme = theme.clone();
         self.reload();
+        // Publish our pid. The single-instance guarantee lives in the lock
+        // taken by `maple-shell settings` (main.rs), which closes any previous
+        // instance before this one starts; writing the pid here is only for
+        // `toggle-settings` to find us.
         let path = pidfile_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -889,40 +873,13 @@ impl Module for Settings {
         let effective_t = theme.transparency_for("settings").clamp(0.0, 1.0);
         let panel_bg = theme.colors.layer1_base.with_alpha(1.0 - effective_t);
 
-        // Soft drop shadow: a few stacked rounded rects with decreasing alpha
-        // read as a blur without needing a real gaussian pass. It lifts the
-        // card off the wallpaper and is what makes the panel look modern
-        // instead of a flat rectangle pasted on the screen.
-        let shadow = theme.colors.shadow;
-        for (i, spread) in [self.s(18.0), self.s(12.0), self.s(6.0)].iter().enumerate() {
-            let a = 0.05 + 0.03 * i as f32;
-            fill_rounded(
-                cr,
-                px - spread,
-                py - spread + self.s(6.0),
-                panel_w + spread * 2.0,
-                panel_h + spread * 2.0,
-                radius + spread,
-                shadow.with_alpha(a),
-            );
-        }
-
+        // Shadow and border come from the shared helpers in `maple_core::render`
+        // so every surface of the shell casts the same shadow and has the same
+        // edge. They used to be inline here, which is why the panel was the
+        // only thing in the shell with a shadow at all.
+        maple_core::render::paint_shadow(cr, theme, px, py, panel_w, panel_h, radius, self.s(18.0));
         fill_rounded(cr, px, py, panel_w, panel_h, radius, panel_bg);
-
-        // Hairline border: brighter on the top edge, which reads as a light
-        // source above the card (the same trick Material 3 uses for elevated
-        // surfaces).
-        stroke_rounded(cr, px, py, panel_w, panel_h, radius, 1.0, theme.colors.layer0_border);
-        stroke_rounded(
-            cr,
-            px + 0.5,
-            py + 0.5,
-            panel_w - 1.0,
-            panel_h - 1.0,
-            radius - 0.5,
-            1.0,
-            theme.colors.outline_variant.with_alpha(0.35),
-        );
+        maple_core::render::paint_card_border(cr, theme, px, py, panel_w, panel_h, radius);
 
         // Header.
         draw_text(
@@ -1218,7 +1175,7 @@ impl Module for Settings {
         // in, like Android's fragment transition. `page_anim` runs 0 -> 1 over
         // ~220 ms; the offset is applied to the whole content block so the
         // title, the controls and the scrollbar all move together.
-        let page_eased = maple_theme::Animation::ease_out(self.page_anim as f32) as f64;
+        let page_eased = self.page_anim.value_f64();
         if page_eased < 0.999 {
             cr.translate((1.0 - page_eased) * self.s(28.0), 0.0);
         }
@@ -1395,13 +1352,7 @@ impl Module for Settings {
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::Tick => {
-                let now = std::time::Instant::now();
-                let dt = self
-                    .last_tick
-                    .map(|t| now.duration_since(t).as_secs_f64())
-                    .unwrap_or(0.016)
-                    .clamp(0.0, 0.1);
-                self.last_tick = Some(now);
+                let dt = self.clock.tick();
                 if self.animate(dt) {
                     Flow::Redraw
                 } else {
@@ -1423,9 +1374,10 @@ impl Module for Settings {
                     }
                 }
                 if let Some(action) = self.hit(x, y) {
-                    // Press pulse: the clicked control flashes for ~180 ms.
+                    // Press pulse: the clicked control flashes briefly.
                     self.pressed = Some(action.clone());
-                    self.press_alpha = 1.0;
+                    self.press.snap(1.0);
+                    self.press.to(0.0, self.theme.animation.short_ms.max(60));
                     match action {
                         Action::SelectPage(p) => {
                             self.page = p;
@@ -1620,6 +1572,9 @@ impl Module for Settings {
                             let _ = std::process::Command::new("nmcli")
                                 .args(["radio", "wifi", if on { "off" } else { "on" }])
                                 .output();
+                            // The cached snapshot is now stale: re-read on the
+                            // next frame so the toggle reflects the new state.
+                            super::netstate::invalidate();
                         }
                         Action::ToggleHotspot => {
                             // Intentionally NOT implemented: creating an AP
@@ -1649,12 +1604,14 @@ impl Module for Settings {
                                     .output();
                                 self.status = format!("Conectando a {ssid}…");
                             }
+                            super::netstate::invalidate();
                         }
                         Action::ConnectBt(mac) => {
                             let _ = std::process::Command::new("bluetoothctl")
                                 .args(["connect", &mac])
                                 .output();
                             self.status = format!("Conectando a {mac}…");
+                            super::netstate::invalidate();
                         }
                         Action::ToggleBluetooth => {
                             let on = std::process::Command::new("bluetoothctl")
@@ -1665,6 +1622,7 @@ impl Module for Settings {
                             let _ = std::process::Command::new("bluetoothctl")
                                 .args(["power", if on { "off" } else { "on" }])
                                 .output();
+                            super::netstate::invalidate();
                         }
                         Action::ToggleNotifications => {
                             self.config.modules.notifications.enabled =
@@ -1858,7 +1816,8 @@ impl Module for Settings {
                 let action = self.hit(x, y);
                 if action != self.hovered {
                     self.hovered = action;
-                    self.hover_alpha_target = if self.hovered.is_some() { 1.0 } else { 0.0 };
+                    let ms = self.theme.animation.short_ms.max(60);
+                    self.hover.to(if self.hovered.is_some() { 1.0 } else { 0.0 }, ms);
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1875,7 +1834,8 @@ impl Module for Settings {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
-                    self.hover_alpha_target = 0.0;
+                    let ms = self.theme.animation.short_ms.max(60);
+                    self.hover.to(0.0, ms);
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -2692,128 +2652,67 @@ impl Settings {
     fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
 
-        // --- WiFi ---
-        let wifi_on = std::process::Command::new("nmcli")
-            .args(["radio", "wifi"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
-            .unwrap_or(false);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", wifi_on, Action::ToggleWifi);
+        // One cached snapshot for the whole page.
+        //
+        // This used to fork `nmcli` four times and `bluetoothctl` three times
+        // ON EVERY FRAME. With the panel animating at 60 fps that is ~420
+        // process spawns per second, and it is exactly why hovering down the
+        // Wi-Fi list stuttered: every hover frame paid for seven forks before
+        // painting a single pixel. `netstate` re-reads at most every 1.5 s and
+        // is invalidated when the user changes something from here.
+        let net = super::netstate::state();
 
-        // Hotspot toggle: read the real state from NetworkManager, not a
-        // local guess (an already-active AP blocks WiFi scanning).
-        let hotspot_on = std::process::Command::new("nmcli")
-            .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.starts_with("MapleHotspot") || l == "Hotspot:wifi")
-            })
-            .unwrap_or(false);
-        self.hotspot_active = hotspot_on;
+        // --- WiFi ---
+        cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", net.wifi_on, Action::ToggleWifi);
+
+        self.hotspot_active = net.hotspot_on;
         cy = self.draw_toggle(
             cr, theme, x, cy, w,
             "Punto de acceso (hotspot)",
-            hotspot_on,
+            net.hotspot_on,
             Action::ToggleHotspot,
         );
 
-        if wifi_on {
+        if net.wifi_on {
             cy = self.section_label(cr, theme, x, cy, w, "Redes disponibles");
-            // Fetch the list once per redraw (nmcli is fast enough here).
-            if let Ok(out) = std::process::Command::new("nmcli")
-                .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"])
-                .output()
-            {
-                let mut seen = std::collections::HashSet::new();
-                let mut shown = 0;
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let parts: Vec<&str> = line.split(':').collect();
-                    if parts.len() < 4 {
-                        continue;
-                    }
-                    let ssid = parts[1].trim().to_string();
-                    if ssid.is_empty() || !seen.insert(ssid.clone()) {
-                        continue;
-                    }
-                    if shown >= 8 {
-                        break;
-                    }
-                    shown += 1;
-                    let active = parts[0].trim() == "*";
-                    let signal: u8 = parts[2].trim().parse().unwrap_or(0);
-                    let secured = !parts[3].trim().is_empty() && parts[3].trim() != "--";
-                    cy = self.draw_net_row(cr, theme, x, cy, w, &ssid, signal, secured, active, Action::ConnectWifi(ssid.clone()));
-                }
-                if shown == 0 {
-                    cy = self.draw_info(cr, theme, x, cy, w, "Sin redes detectadas");
-                }
+            if net.networks.is_empty() {
+                cy = self.draw_info(cr, theme, x, cy, w, "Sin redes detectadas");
+            }
+            for n in &net.networks {
+                cy = self.draw_net_row(
+                    cr, theme, x, cy, w,
+                    &n.ssid, n.signal, n.secured, n.active,
+                    Action::ConnectWifi(n.ssid.clone()),
+                );
             }
         }
 
         // --- Bluetooth ---
         cy += self.s(12.0);
-        let bt_on = std::process::Command::new("bluetoothctl")
-            .arg("show")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Powered: yes"))
-            .unwrap_or(false);
-        cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", bt_on, Action::ToggleBluetooth);
+        cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", net.bt_on, Action::ToggleBluetooth);
 
-        if bt_on {
-            // Connected first, then paired devices (Android ordering).
-            let connected = std::process::Command::new("bluetoothctl")
-                .args(["devices", "Connected"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
-
+        if net.bt_on {
             cy = self.section_label(cr, theme, x, cy, w, "Dispositivos");
-            let mut shown = 0;
-            // Paired devices.
-            let paired = std::process::Command::new("bluetoothctl")
-                .args(["devices", "Paired"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
-            for line in paired.lines() {
-                if shown >= 6 {
-                    break;
-                }
-                let mut it = line.splitn(3, ' ');
-                let _ = it.next();
-                let Some(mac) = it.next() else { continue };
-                let name = it.next().unwrap_or(mac).to_string();
-                let is_conn = connected.contains(mac);
-                shown += 1;
-                cy = self.draw_net_row(
-                    cr, theme, x, cy, w, &name, 0, false, is_conn,
-                    Action::ConnectBt(mac.to_string()),
-                );
-            }
-            if shown == 0 {
+            if net.bt_devices.is_empty() {
                 cy = self.draw_info(
                     cr, theme, x, cy, w,
                     "Sin dispositivos emparejados. Usa «bluetoothctl scan on» para buscar.",
                 );
             }
+            for d in &net.bt_devices {
+                cy = self.draw_net_row(
+                    cr, theme, x, cy, w, &d.name, 0, false, d.connected,
+                    Action::ConnectBt(d.mac.clone()),
+                );
+            }
         }
 
         // Active connections summary.
-        if let Ok(out) = std::process::Command::new("nmcli")
-            .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"])
-            .output()
-        {
+        if !net.active_connections.is_empty() {
             cy += self.s(10.0);
             cy = self.section_label(cr, theme, x, cy, w, "Conexiones activas");
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() < 3 {
-                    continue;
-                }
-                let text = format!("{} · {} · {}", parts[0], parts[1], parts[2]);
-                cy = self.draw_info(cr, theme, x, cy, w, &text);
+            for text in &net.active_connections {
+                cy = self.draw_info(cr, theme, x, cy, w, text);
             }
         }
         cy
@@ -3575,30 +3474,15 @@ impl Settings {
         self.hits.push(Hit { x, y: cy, w: bw, h: bh, action: Action::ReloadHyprland });
         cy += bh + self.s(16.0);
 
-        // Live info from hyprctl.
-        if let Ok(out) = std::process::Command::new("hyprctl").args(["version"]).output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let first = text.lines().next().unwrap_or("");
-            draw_text(cr, first, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
+        // Live info from hyprctl, cached: this used to fork twice per frame.
+        let version = super::sysprobe::hyprland_version();
+        if !version.is_empty() {
+            draw_text(cr, &version, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.8, x, cy, Some(w), true);
             cy += self.s(22.0);
         }
-        if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if let Some(arr) = v.as_array() {
-                    for m in arr {
-                        let line = format!(
-                            "{}: {}x{} @ {}Hz scale {}",
-                            m["name"].as_str().unwrap_or("?"),
-                            m["width"].as_u64().unwrap_or(0),
-                            m["height"].as_u64().unwrap_or(0),
-                            m["refreshRate"].as_f64().unwrap_or(0.0),
-                            m["scale"].as_f64().unwrap_or(1.0),
-                        );
-                        draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
-                        cy += self.s(20.0);
-                    }
-                }
-            }
+        for line in super::sysprobe::monitor_lines() {
+            draw_text(cr, &line, &theme.fonts.family.main, self.fs(theme.fonts.size.small), pango::Weight::Normal, theme.colors.on_layer1, 0.7, x, cy, Some(w), true);
+            cy += self.s(20.0);
         }
         cy
     }
@@ -3649,24 +3533,9 @@ impl Settings {
         let mut cy = y;
         cy = self.section_label(cr, theme, x, cy, w, "Paquetes pendientes");
 
-        // pacman
-        let pacman = std::process::Command::new("checkupdates")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-            .unwrap_or(0);
-        // AUR
-        let aur = ["yay", "paru"]
-            .iter()
-            .find_map(|h| {
-                std::process::Command::new(h)
-                    .arg("-Qua")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-            })
-            .unwrap_or(0);
+        // Cached: `checkupdates` takes 0.5-1.9 s and used to run on every
+        // frame of this page.
+        let (pacman, aur) = super::sysprobe::pending_updates();
 
         cy = self.draw_info(cr, theme, x, cy, w, &format!("pacman: {pacman} actualizaciones"));
         cy = self.draw_info(cr, theme, x, cy, w, &format!("AUR: {aur} actualizaciones"));
@@ -3731,12 +3600,7 @@ impl Settings {
             .map(|f| f as u64)
             .unwrap_or(0);
         let user = std::env::var("USER").unwrap_or_default();
-        let hypr = std::process::Command::new("hyprctl")
-            .arg("version")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(String::from))
-            .unwrap_or_default();
+        let hypr = super::sysprobe::hyprland_version();
 
         let rows: [(&str, &str, String); 7] = [
             ("person", "Usuario", format!("{user}@{hostname}")),
