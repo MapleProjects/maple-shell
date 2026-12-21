@@ -771,7 +771,11 @@ impl Settings {
 
     /// Start the page transition: the new content slides in from the right.
     fn start_page_anim(&mut self) {
-        let ms = self.theme.animation.medium_ms.max(120);
+        // Short slide-in. `medium_ms` is 300 ms by default, which made a tab
+        // switch feel sluggish: the content was still sliding in while the
+        // user was already looking at it. 120 ms is enough to read as a
+        // transition without delaying the page.
+        let ms = self.theme.animation.short_ms.max(80);
         self.page_anim.snap(0.0);
         self.page_anim.to(1.0, ms);
     }
@@ -994,20 +998,37 @@ impl Module for Settings {
                     let press = self.press_for(&action);
                     let active = self.open_category == Some(category);
 
-                    // Highlight pill behind the icon only, faded by the
-                    // animation so it eases in instead of snapping.
+                    // Hover feedback covers the WHOLE row, not just the icon
+                    // pill: the pointer is over the label, so the label has to
+                    // react. The pill alone read as "only the icon lights up".
+                    if hover > 0.002 {
+                        fill_rounded(
+                            cr,
+                            nav_x,
+                            nav_y,
+                            nav_w,
+                            row_h,
+                            theme.rounding.normal as f64,
+                            self.state_layer(theme, hover),
+                        );
+                    }
+                    if press > 0.002 {
+                        fill_rounded(
+                            cr,
+                            nav_x,
+                            nav_y,
+                            nav_w,
+                            row_h,
+                            theme.rounding.normal as f64,
+                            theme.colors.primary.with_alpha((0.18 * press) as f32),
+                        );
+                    }
+
+                    // The open category keeps its filled pill behind the icon.
                     let pill = self.s(34.0);
                     let px_icon = nav_x + self.s(8.0);
                     let py_icon = nav_y + (row_h - pill) / 2.0;
-                    let pill_fill = if active {
-                        theme.colors.secondary_container
-                    } else {
-                        self.state_layer(theme, hover)
-                    };
-                    if active || hover > 0.002 {
-                        fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
-                    }
-                    if press > 0.002 {
+                    if active {
                         fill_rounded(
                             cr,
                             px_icon,
@@ -1015,7 +1036,7 @@ impl Module for Settings {
                             pill,
                             pill,
                             pill / 2.0,
-                            theme.colors.primary.with_alpha((0.18 * press) as f32),
+                            theme.colors.secondary_container,
                         );
                     }
 
@@ -1168,18 +1189,40 @@ impl Module for Settings {
                         let hover = self.hover_for(&action);
                         let press = self.press_for(&action);
 
+                        // Hover feedback covers the WHOLE row, not just the
+                        // icon pill. The pill alone read as "only the icon
+                        // lights up" and made the row feel unresponsive: the
+                        // pointer is over the label, so the label has to react.
+                        if hover > 0.002 {
+                            fill_rounded(
+                                cr,
+                                nav_x,
+                                nav_y,
+                                nav_w,
+                                row_h,
+                                theme.rounding.normal as f64,
+                                self.state_layer(theme, hover),
+                            );
+                        }
+                        if press > 0.002 {
+                            fill_rounded(
+                                cr,
+                                nav_x,
+                                nav_y,
+                                nav_w,
+                                row_h,
+                                theme.rounding.normal as f64,
+                                theme.colors.primary.with_alpha((0.18 * press) as f32),
+                            );
+                        }
+
                         let pill = self.s(32.0);
                         let px_icon = nav_x + self.s(8.0);
                         let py_icon = nav_y + (row_h - pill) / 2.0;
-                        let pill_fill = if selected {
-                            theme.colors.secondary_container
-                        } else {
-                            self.state_layer(theme, hover)
-                        };
-                        if selected || hover > 0.002 {
-                            fill_rounded(cr, px_icon, py_icon, pill, pill, pill / 2.0, pill_fill);
-                        }
-                        if press > 0.002 {
+                        // The selected page keeps its filled pill; a hovered
+                        // row already has the full-row wash above, so the pill
+                        // only needs to appear when selected.
+                        if selected {
                             fill_rounded(
                                 cr,
                                 px_icon,
@@ -1187,7 +1230,7 @@ impl Module for Settings {
                                 pill,
                                 pill,
                                 pill / 2.0,
-                                theme.colors.primary.with_alpha((0.18 * press) as f32),
+                                theme.colors.secondary_container,
                             );
                         }
 
@@ -1959,8 +2002,12 @@ impl Module for Settings {
                 let action = self.hit(x, y);
                 if action != self.hovered {
                     self.hovered = action;
-                    let ms = self.theme.animation.short_ms.max(60);
-                    self.hover.to(if self.hovered.is_some() { 1.0 } else { 0.0 }, ms);
+                    // Snap, not animate. The hover wash is a state layer: it
+                    // has to appear the instant the pointer lands on a row.
+                    // Animating it over 150 ms made the menu feel like it was
+                    // "not responding" — the pointer was already on the next
+                    // row while the previous one was still fading in.
+                    self.hover.snap(if self.hovered.is_some() { 1.0 } else { 0.0 });
                     return Flow::Redraw;
                 }
                 Flow::Idle
@@ -1977,8 +2024,7 @@ impl Module for Settings {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
-                    let ms = self.theme.animation.short_ms.max(60);
-                    self.hover.to(0.0, ms);
+                    self.hover.snap(0.0);
                     return Flow::Redraw;
                 }
                 Flow::Idle
