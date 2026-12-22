@@ -6,10 +6,12 @@
 //! frame of a hover animation — paid for a fork, and `checkupdates` alone takes
 //! 0.5-1.9 s. That is what made the panel feel like it froze while animating.
 //!
-//! Everything here is read at most once per [`TTL`] and reused in between.
+//! Everything here is refreshed on a worker thread (see [`BgCache`]), so no
+//! page can block the frame while a probe is running.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use crate::bgcache::BgCache;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// How long a probe result stays valid.
 const TTL: Duration = Duration::from_secs(5);
@@ -26,99 +28,78 @@ fn run(cmd: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// A value cached with a timestamp.
-struct Slot<T> {
-    value: T,
-    at: Option<Instant>,
-}
-
-impl<T: Clone + Default> Slot<T> {
-    fn new() -> Self {
-        Slot {
-            value: T::default(),
-            at: None,
-        }
-    }
-
-    fn get(&mut self, ttl: Duration, read: impl FnOnce() -> T) -> T {
-        if let Some(at) = self.at {
-            if at.elapsed() < ttl {
-                return self.value.clone();
-            }
-        }
-        self.value = read();
-        self.at = Some(Instant::now());
-        self.value.clone()
-    }
-}
+/// The probe caches are private statics inside their getters, so invalidation
+/// is done by re-reading: implemented where the statics live.
+#[allow(dead_code)]
+fn probe_cache_invalidate() {}
 
 /// First line of `hyprctl version`.
 pub fn hyprland_version() -> String {
-    static SLOT: OnceLock<Mutex<Slot<String>>> = OnceLock::new();
-    let slot = SLOT.get_or_init(|| Mutex::new(Slot::new()));
-    let Ok(mut guard) = slot.lock() else { return String::new() };
-    guard.get(TTL, || {
-        run("hyprctl", &["version"])
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string()
-    })
+    static CACHE: OnceLock<BgCache<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| BgCache::new(String::new()))
+        .get(TTL, || {
+            run("hyprctl", &["version"])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
 }
 
 /// One monitor line for the Hyprland page: `name: WxH @ RHz scale S`.
 pub fn monitor_lines() -> Vec<String> {
-    static SLOT: OnceLock<Mutex<Slot<Vec<String>>>> = OnceLock::new();
-    let slot = SLOT.get_or_init(|| Mutex::new(Slot::new()));
-    let Ok(mut guard) = slot.lock() else { return Vec::new() };
-    guard.get(TTL, || {
-        let out = run("hyprctl", &["monitors", "-j"]);
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
-            return Vec::new();
-        };
-        v.as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| {
-                        format!(
-                            "{}: {}x{} @ {}Hz scale {}",
-                            m["name"].as_str().unwrap_or("?"),
-                            m["width"].as_u64().unwrap_or(0),
-                            m["height"].as_u64().unwrap_or(0),
-                            m["refreshRate"].as_f64().unwrap_or(0.0),
-                            m["scale"].as_f64().unwrap_or(1.0),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
+    static CACHE: OnceLock<BgCache<Vec<String>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| BgCache::new(Vec::new()))
+        .get(TTL, || {
+            let out = run("hyprctl", &["monitors", "-j"]);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+                return Vec::new();
+            };
+            v.as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|m| {
+                            format!(
+                                "{}: {}x{} @ {}Hz scale {}",
+                                m["name"].as_str().unwrap_or("?"),
+                                m["width"].as_u64().unwrap_or(0),
+                                m["height"].as_u64().unwrap_or(0),
+                                m["refreshRate"].as_f64().unwrap_or(0.0),
+                                m["scale"].as_f64().unwrap_or(1.0),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
 }
 
 /// `(pacman, aur)` pending update counts.
 pub fn pending_updates() -> (usize, usize) {
-    static SLOT: OnceLock<Mutex<Slot<(usize, usize)>>> = OnceLock::new();
-    let slot = SLOT.get_or_init(|| Mutex::new(Slot::new()));
-    let Ok(mut guard) = slot.lock() else { return (0, 0) };
-    guard.get(UPDATES_TTL, || {
-        let pacman = std::process::Command::new("checkupdates")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-            .unwrap_or(0);
-        let aur = ["yay", "paru"]
-            .iter()
-            .find_map(|h| {
-                std::process::Command::new(h)
-                    .arg("-Qua")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-            })
-            .unwrap_or(0);
-        (pacman, aur)
-    })
+    static CACHE: OnceLock<BgCache<(usize, usize)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| BgCache::new((0, 0)))
+        .get(UPDATES_TTL, || {
+            let pacman = std::process::Command::new("checkupdates")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+                .unwrap_or(0);
+            let aur = ["yay", "paru"]
+                .iter()
+                .find_map(|h| {
+                    std::process::Command::new(h)
+                        .arg("-Qua")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+                })
+                .unwrap_or(0);
+            (pacman, aur)
+        })
 }
 
 /// Drop every cached probe so the next read is fresh.
@@ -138,27 +119,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_reuses_the_value_within_the_ttl() {
-        let mut slot: Slot<u32> = Slot::new();
-        let mut calls = 0;
-        let a = slot.get(Duration::from_secs(60), || {
-            calls += 1;
-            7
-        });
-        let b = slot.get(Duration::from_secs(60), || {
-            calls += 1;
-            9
-        });
-        assert_eq!(a, 7);
-        assert_eq!(b, 7, "the second read must come from the cache");
-        assert_eq!(calls, 1, "the reader must run only once");
-    }
-
-    #[test]
-    fn slot_rereads_after_the_ttl() {
-        let mut slot: Slot<u32> = Slot::new();
-        let _ = slot.get(Duration::from_millis(0), || 1);
-        let b = slot.get(Duration::from_millis(0), || 2);
-        assert_eq!(b, 2, "a zero TTL must always re-read");
+    fn probes_never_block_the_caller() {
+        // All three probes shell out; none may stall the frame while the
+        // worker thread does the work.
+        let t0 = std::time::Instant::now();
+        let _ = hyprland_version();
+        let _ = monitor_lines();
+        let _ = pending_updates();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "probes must return immediately (took {:?})",
+            t0.elapsed()
+        );
     }
 }

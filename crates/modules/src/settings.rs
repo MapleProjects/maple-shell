@@ -482,6 +482,10 @@ pub struct Settings {
     /// Last pointer position seen, so an external `settings.toggle` can be
     /// ignored while the user is working inside the card.
     last_pointer: (f64, f64),
+    /// Last probe generation painted, so a background refresh that landed
+    /// triggers one repaint (the cached pages would otherwise stay blank until
+    /// the next pointer move).
+    probe_gen: u64,
 }
 
 impl Settings {
@@ -525,6 +529,7 @@ impl Settings {
             panel_rect: None,
             outside_since: None,
             last_pointer: (0.0, 0.0),
+            probe_gen: 0,
         }
     }
 
@@ -1492,7 +1497,17 @@ impl Module for Settings {
         match ev {
             ModuleEvent::Tick => {
                 let dt = self.clock.tick();
-                if self.animate(dt) {
+                let mut dirty = self.animate(dt);
+                // A background probe finished: repaint once so the page shows
+                // the data it was waiting for. Without this the network page
+                // stayed empty until the pointer moved, because `Tick`
+                // returning `Idle` never paints.
+                let gen = super::netstate::generation();
+                if gen != self.probe_gen {
+                    self.probe_gen = gen;
+                    dirty = true;
+                }
+                if dirty {
                     Flow::Redraw
                 } else {
                     Flow::Idle

@@ -10,8 +10,9 @@
 //! in between. A change made from the panel (toggling Wi-Fi, connecting to a
 //! network) calls [`invalidate`] so the next frame re-reads immediately.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use crate::bgcache::BgCache;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// How long a snapshot stays valid. Long enough that a hover animation never
 /// pays for a fork, short enough that a network appearing shows up quickly.
@@ -53,43 +54,30 @@ pub struct NetState {
     pub active_connections: Vec<String>,
 }
 
-struct Cached {
-    state: NetState,
-    at: Option<Instant>,
-}
-
-fn cache() -> &'static Mutex<Cached> {
-    static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(Cached {
-            state: NetState::default(),
-            at: None,
-        })
-    })
+fn cache() -> &'static BgCache<NetState> {
+    static CACHE: OnceLock<BgCache<NetState>> = OnceLock::new();
+    CACHE.get_or_init(|| BgCache::new(NetState::default()))
 }
 
 /// Drop the snapshot so the next [`state`] call re-reads from the system.
 pub fn invalidate() {
-    if let Ok(mut guard) = cache().lock() {
-        guard.at = None;
-    }
+    cache().invalidate();
 }
 
-/// Current network state, re-reading it only when the snapshot is stale.
+/// Current network state, **never blocking the caller**.
+///
+/// The snapshot is refreshed on a worker thread; this returns whatever was
+/// last known. That is what keeps the panel responsive: `bluetoothctl
+/// --timeout 4 scan on` used to run inside `draw()` and froze the whole UI for
+/// 4.1 s on the very frame the Conexiones category opened.
 pub fn state() -> NetState {
-    if let Ok(guard) = cache().lock() {
-        if let Some(at) = guard.at {
-            if at.elapsed() < TTL {
-                return guard.state.clone();
-            }
-        }
-    }
-    let fresh = read_state();
-    if let Ok(mut guard) = cache().lock() {
-        guard.state = fresh.clone();
-        guard.at = Some(Instant::now());
-    }
-    fresh
+    cache().get(TTL, read_state)
+}
+
+/// Number of completed background refreshes, so a repainting module can tell
+/// when new data landed (and only repaint then).
+pub fn generation() -> u64 {
+    cache().generation()
 }
 
 fn run(cmd: &str, args: &[&str]) -> String {
@@ -240,11 +228,46 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_forces_a_reread() {
+    fn state_never_blocks_the_caller() {
+        // Whatever the system answers, the call has to return at once: the
+        // expensive probes live on the worker thread now.
+        let t0 = std::time::Instant::now();
         let _ = state();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "state() must not block the UI thread (took {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn invalidate_forces_a_reread() {
+        // Wait for any refresh left over from another test to settle: a worker
+        // still running blocks a new one (that is the whole point of the
+        // `running` guard), and this assertion is about invalidation, not
+        // about racing the previous test's scan.
+        let mut last = generation();
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let now = generation();
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+
+        let before = generation();
         invalidate();
-        // After invalidating, the cache timestamp is cleared.
-        let guard = cache().lock().unwrap();
-        assert!(guard.at.is_none(), "invalidate must clear the timestamp");
+        let _ = state();
+        for _ in 0..400 {
+            if generation() > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            generation() > before,
+            "invalidate must trigger a background refresh"
+        );
     }
 }

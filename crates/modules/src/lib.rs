@@ -6,6 +6,7 @@
 //! to the whole shell.
 
 pub mod bar;
+pub mod bgcache;
 pub mod polkit;
 pub mod resources;
 pub mod corners;
