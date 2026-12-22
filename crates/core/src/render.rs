@@ -92,9 +92,7 @@ pub fn draw_text(
     ellipsize: bool,
 ) -> f64 {
     let layout = pangocairo::functions::create_layout(cr);
-    let mut desc = FontDescription::from_string(font_family);
-    desc.set_absolute_size(px_size * pango::SCALE as f64);
-    desc.set_weight(weight);
+    let desc = font_description(font_family, px_size, weight);
     layout.set_font_description(Some(&desc));
     if let Some(w) = max_width {
         layout.set_width((w * pango::SCALE as f64) as i32);
@@ -108,6 +106,37 @@ pub fn draw_text(
     set_color(cr, color, alpha);
     pangocairo::functions::show_layout(cr, &layout);
     w as f64
+}
+
+/// Cached `FontDescription` for a (family, size, weight) triple.
+///
+/// `FontDescription::from_string` parses the family string on every call, and
+/// `draw_text` runs ~60 times per frame on the settings panel. The set of
+/// distinct triples is tiny, so a process-wide map removes the parse from the
+/// hot path entirely.
+fn font_description(font_family: &str, px_size: f64, weight: pango::Weight) -> FontDescription {
+    type Key = (String, u32, u32);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Key, FontDescription>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key: Key = (
+        font_family.to_string(),
+        (px_size * 100.0).round() as u32,
+        weight_key(weight),
+    );
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let mut desc = FontDescription::from_string(font_family);
+    desc.set_absolute_size(px_size * pango::SCALE as f64);
+    desc.set_weight(weight);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, desc.clone());
+    }
+    desc
 }
 
 /// Measure text without drawing.

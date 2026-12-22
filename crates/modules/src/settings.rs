@@ -15,6 +15,7 @@
 use maple_core::render::{draw_icon, draw_text, fill_rounded, measure_text, stroke_rounded};
 use maple_core::{Flow, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
+use std::rc::Rc;
 use pangocairo::cairo::Context;
 use pangocairo::pango;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
@@ -406,7 +407,9 @@ enum Action {
 
 pub struct Settings {
     config: maple_config::Config,
-    theme: Theme,
+    /// Shared, so `draw` can hand a cheap clone to the `&mut self` helpers
+    /// without cloning the whole theme (it owns a HashMap: ~4ms per frame).
+    theme: Rc<Theme>,
     /// Token key currently open in the colour picker (`None` = closed).
     picker_key: Option<String>,
     /// Hue 0..360 and saturation/value 0..1 of the picker.
@@ -484,7 +487,7 @@ pub struct Settings {
 impl Settings {
     pub fn new() -> Self {
         let config = maple_config::Config::load().unwrap_or_default();
-        let theme = config.theme();
+        let theme = Rc::new(config.theme());
         Settings {
             config,
             theme,
@@ -528,7 +531,7 @@ impl Settings {
     fn reload(&mut self) {
         if let Ok(cfg) = maple_config::Config::load() {
             self.config = cfg;
-            self.theme = self.config.theme();
+            self.theme = Rc::new(self.config.theme());
         }
     }
 
@@ -540,7 +543,7 @@ impl Settings {
     /// and only refresh on `theme.changed`. A drag now also broadcasts a
     /// throttled preview so the rest of the shell follows the pointer.
     fn apply_preview(&mut self) {
-        self.theme = self.config.theme();
+        self.theme = Rc::new(self.config.theme());
         self.broadcast_preview();
     }
 
@@ -576,7 +579,7 @@ impl Settings {
     }
 
     fn apply_live(&mut self) {
-        self.theme = self.config.theme();
+        self.theme = Rc::new(self.config.theme());
         let path = maple_config::default_config_path();
         let _ = self.config.save_to(&path);
         if let Ok(mut client) = maple_ipc::Client::connect_default() {
@@ -873,7 +876,7 @@ fn hex_to_hsv(hex: &str) -> Option<(f32, f32, f32)> {
 
 impl Module for Settings {
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
-        self.theme = theme.clone();
+        self.theme = Rc::new(theme.clone());
         self.reload();
         // Publish our pid. The single-instance guarantee lives in the lock
         // taken by `maple-shell settings` (main.rs), which closes any previous
@@ -889,6 +892,7 @@ impl Module for Settings {
     fn draw(&mut self, cr: &Context, _theme: &Theme, size: SurfaceSize) {
         // Paint with our own theme: `apply_preview` updates it on every drag
         // frame, while the runtime's copy only changes on theme.changed.
+        // Cheap: `Rc` clone, not a deep copy of the theme's HashMap.
         let theme = &self.theme.clone();
         self.hits.clear();
         self.tracks.clear();
@@ -1962,6 +1966,14 @@ impl Module for Settings {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
+                if std::env::var_os("MAPLE_PROFILE").is_some() {
+                    eprintln!(
+                        "[move] x={x} y={y} hovered={:?} hits={} hit={:?}",
+                        self.hovered,
+                        self.hits.len(),
+                        self.hit(x, y)
+                    );
+                }
                 // Remember where the pointer is: an external `settings.toggle`
                 // is ignored while the pointer is inside the card.
                 self.last_pointer = (x, y);

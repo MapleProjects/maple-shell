@@ -500,6 +500,9 @@ impl LayerApp {
     }
 
     fn apply_flow(&mut self, flow: Flow) {
+        if std::env::var_os("MAPLE_PROFILE").is_some() {
+            eprintln!("[flow] {:?}", flow);
+        }
         match flow {
             Flow::Idle => {}
             Flow::Redraw => {
@@ -632,6 +635,9 @@ impl LayerApp {
     /// Repaint every surface. The module is asked to draw once per surface so
     /// it can adapt to each output's size and name.
     fn draw(&mut self) {
+        if std::env::var_os("MAPLE_PROFILE").is_some() {
+            eprintln!("[draw] surfaces={}", self.surfaces.len());
+        }
         for i in 0..self.surfaces.len() {
             self.draw_surface(i);
         }
@@ -639,8 +645,15 @@ impl LayerApp {
     }
 
     fn draw_surface(&mut self, idx: usize) {
+        let t0 = std::time::Instant::now();
         let Some(surf) = self.surfaces.get_mut(idx) else { return };
         if !surf.configured || surf.width == 0 || surf.height == 0 {
+            if std::env::var_os("MAPLE_PROFILE").is_some() {
+                eprintln!(
+                    "[skip] configured={} w={} h={}",
+                    surf.configured, surf.width, surf.height
+                );
+            }
             return;
         }
         let scale = surf.scale.max(1);
@@ -652,6 +665,9 @@ impl LayerApp {
             surf.pool
                 .create_buffer(phys_w, phys_h, stride, wl_shm::Format::Argb8888)
         else {
+            if std::env::var_os("MAPLE_PROFILE").is_some() {
+                eprintln!("[nobuf] phys={}x{} stride={}", phys_w, phys_h, stride);
+            }
             return;
         };
 
@@ -687,7 +703,11 @@ impl LayerApp {
             if full_clear {
                 render::clear(&cr);
             }
+            let tm = std::time::Instant::now();
             self.module.draw(&cr, &self.theme, size);
+            if std::env::var_os("MAPLE_PROFILE").is_some() {
+                eprintln!("[mod] {}us", tm.elapsed().as_micros());
+            }
         }
 
         surf.layer.wl_surface().damage_buffer(0, 0, phys_w, phys_h);
@@ -700,6 +720,9 @@ impl LayerApp {
         let region_key = format!("{region:?}");
         if surf.last_input_region.as_deref() == Some(region_key.as_str()) {
             surf.layer.commit();
+            if std::env::var_os("MAPLE_PROFILE").is_some() {
+                eprintln!("[frame-fast] draw={}us", t0.elapsed().as_micros());
+            }
             return;
         }
         surf.last_input_region = Some(region_key);
@@ -726,6 +749,17 @@ impl LayerApp {
         }
 
         surf.layer.commit();
+        if std::env::var_os("MAPLE_PROFILE").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let start = T0.get_or_init(std::time::Instant::now);
+            let now = start.elapsed().as_micros() as u64;
+            let prev = LAST.swap(now, std::sync::atomic::Ordering::Relaxed);
+            let gap = if prev == 0 { 0 } else { now - prev };
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("[frame] n={} gap={}us draw={}us", n, gap, t0.elapsed().as_micros());
+        }
     }
 
     /// Index of the surface a Wayland object belongs to.
@@ -1063,6 +1097,9 @@ impl PointerHandler for LayerApp {
                     // bogus (1,1) and would cancel an in-progress drag.
                 }
                 PointerEventKind::Motion { .. } => {
+                    if std::env::var_os("MAPLE_PROFILE").is_some() {
+                        eprintln!("[motion] x={} y={}", event.position.0, event.position.1);
+                    }
                     // Drop the spurious (1,1) motions the compositor emits
                     // between real ones: they cancel in-progress drags.
                     if event.position.0 <= 1.0 && event.position.1 <= 1.0 {
