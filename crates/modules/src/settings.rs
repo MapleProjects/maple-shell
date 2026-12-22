@@ -56,6 +56,8 @@ enum Page {
     Panels,
     /// Iconos y textos de la shell, todos en un sitio.
     IconsAndText,
+    /// Lanzador de aplicaciones (SUPER+D).
+    Launcher,
     /// Monitores: resolución, escala, refresco, rotación y posición.
     Display,
     // --- Sistema ---
@@ -74,7 +76,7 @@ enum Page {
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 17] = [
+    const ALL: [Page; 18] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
@@ -82,6 +84,7 @@ impl Page {
         Page::Bar,
         Page::Panels,
         Page::IconsAndText,
+        Page::Launcher,
         Page::Display,
         Page::Notifications,
         Page::Power,
@@ -103,6 +106,7 @@ impl Page {
             Page::Bar => "Barra",
             Page::Panels => "Paneles",
             Page::IconsAndText => "Iconos y textos",
+            Page::Launcher => "Lanzador",
             Page::Display => "Pantalla",
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
@@ -125,6 +129,7 @@ impl Page {
             Page::Bar => "toast",
             Page::Panels => "dashboard",
             Page::IconsAndText => "label",
+            Page::Launcher => "search",
             Page::Display => "monitor",
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
@@ -147,6 +152,7 @@ impl Page {
             Page::Bar => "Contenido y disposición de la barra",
             Page::Panels => "Sidebar, dock, OSD y controles de medios",
             Page::IconsAndText => "Iconos de aplicaciones, dock y etiquetas",
+            Page::Launcher => "Resultados, atajos y acciones del lanzador",
             Page::Display => "Resolución, escala, refresco, rotación y posición",
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
@@ -166,7 +172,7 @@ impl Page {
             Page::Personalization | Page::Accents | Page::Animations | Page::Wallpaper => {
                 Category::Appearance
             }
-            Page::Bar | Page::Panels | Page::IconsAndText => Category::Interface,
+            Page::Bar | Page::Panels | Page::IconsAndText | Page::Launcher => Category::Interface,
             Page::Display => Category::Display,
             Page::Notifications | Page::Power => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
@@ -252,6 +258,7 @@ impl Category {
                 ("Barra", vec![Page::Bar]),
                 ("Paneles", vec![Page::Panels]),
                 ("Iconos y textos", vec![Page::IconsAndText]),
+                ("Lanzador", vec![Page::Launcher]),
             ],
             Category::Display => vec![("Monitores", vec![Page::Display])],
             Category::System => vec![
@@ -327,6 +334,15 @@ enum Action {
     RemoveIconOverride(String),
     /// Show or hide the workspace numbers.
     ToggleWorkspaceNumbers,
+    // Lanzador
+    /// Accept ctrl+j / ctrl+k as down / up.
+    ToggleLauncherVim,
+    /// Offer reboot / shutdown / logout / suspend in `>` mode.
+    ToggleLauncherDangerous,
+    /// Step the maximum number of visible results.
+    CycleLauncherMaxShown,
+    /// Open the launcher to try it.
+    OpenLauncher,
     /// Focus a text field so it captures keystrokes.
     FocusField(TextField),
     /// Commit the icon override currently typed in the fields.
@@ -1739,6 +1755,7 @@ impl Module for Settings {
             Page::Bar => cy = self.draw_bar(cr, theme, cx, cy, cw),
             Page::Panels => cy = self.draw_panels(cr, theme, cx, cy, cw),
             Page::IconsAndText => cy = self.draw_icons_and_text(cr, theme, cx, cy, cw),
+            Page::Launcher => cy = self.draw_launcher(cr, theme, cx, cy, cw),
             Page::Display => cy = self.draw_display(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
@@ -2368,6 +2385,38 @@ impl Module for Settings {
                                 self.focused_field = None;
                                 self.apply_live();
                             }
+                        }
+                        Action::ToggleLauncherVim => {
+                            self.config.modules.launcher.vim_keybinds =
+                                !self.config.modules.launcher.vim_keybinds;
+                            self.apply_live();
+                        }
+                        Action::ToggleLauncherDangerous => {
+                            self.config.modules.launcher.enable_dangerous_actions =
+                                !self.config.modules.launcher.enable_dangerous_actions;
+                            self.apply_live();
+                        }
+                        Action::CycleLauncherMaxShown => {
+                            let m = &mut self.config.modules.launcher.max_shown;
+                            *m = match *m {
+                                0..=5 => 8,
+                                6..=8 => 10,
+                                9..=10 => 14,
+                                _ => 5,
+                            };
+                            self.apply_live();
+                        }
+                        Action::OpenLauncher => {
+                            // The launcher is its own process: spawn the toggle
+                            // so it opens on top of the panel.
+                            let exe = std::env::current_exe()
+                                .unwrap_or_else(|_| std::path::PathBuf::from("maple-shell"));
+                            let _ = std::process::Command::new(exe)
+                                .arg("toggle-launcher")
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
                         }
                         Action::ToggleWorkspaceNumbers => {
                             let ws = &mut self.config.modules.bar.workspaces;
@@ -3050,6 +3099,97 @@ impl Settings {
 
     /// Iconos y textos: todo lo que el usuario puede renombrar o reiconizar,
     /// reunido en un solo sitio en vez de repartido por otras páginas.
+    /// Lanzador (SUPER+D): resultados, atajos y acciones.
+    ///
+    /// El launcher es ahora un módulo de maple-shell, así que sus ajustes
+    /// viven aquí y no en `~/.config/caelestia/shell.json` como cuando era un
+    /// binario suelto.
+    fn draw_launcher(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        let l = self.config.modules.launcher.clone();
+
+        cy = self.section_label(cr, theme, x, cy, w, "Resultados");
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            &format!("Máximo de resultados visibles: {}", l.max_shown),
+        );
+        cy = self.draw_button(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Cambiar el máximo",
+            "format_list_numbered",
+            true,
+            Action::CycleLauncherMaxShown,
+        );
+
+        cy += self.s(6.0);
+        cy = self.section_label(cr, theme, x, cy, w, "Teclado");
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Atajos vim (ctrl+j / ctrl+k)",
+            l.vim_keybinds,
+            Action::ToggleLauncherVim,
+        );
+
+        cy += self.s(6.0);
+        cy = self.section_label(cr, theme, x, cy, w, "Acciones");
+        cy = self.draw_toggle(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Permitir acciones peligrosas (reiniciar, apagar…)",
+            l.enable_dangerous_actions,
+            Action::ToggleLauncherDangerous,
+        );
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            &format!(
+                "Prefijo de comandos: {}  ·  prefijo de campo: {}",
+                l.action_prefix, l.special_prefix
+            ),
+        );
+
+        cy += self.s(6.0);
+        cy = self.section_label(cr, theme, x, cy, w, "Probar");
+        cy = self.draw_button(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Abrir el lanzador",
+            "search",
+            true,
+            Action::OpenLauncher,
+        );
+        cy = self.draw_info(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "SUPER+D lo abre y lo cierra. Escribe \">\" para comandos y \":\" para buscar por campo.",
+        );
+        cy
+    }
+
     fn draw_icons_and_text(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
 

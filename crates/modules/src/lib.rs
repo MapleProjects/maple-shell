@@ -15,6 +15,7 @@ pub mod display;
 pub mod netstate;
 pub mod sysprobe;
 pub mod dock;
+pub mod launcher;
 pub mod lock;
 pub mod media;
 pub mod notifications;

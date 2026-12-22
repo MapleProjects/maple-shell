@@ -31,6 +31,7 @@ fn main() -> Result<()> {
         "notifications" => run_module("notifications"),
         "osd" => run_module("osd"),
         "overview" => run_module("overview"),
+        "launcher" => run_module("launcher"),
         "lock" => run_module("lock"),
         "wallpaper" => run_module("wallpaper"),
         "settings" => run_module("settings"),
@@ -43,6 +44,7 @@ fn main() -> Result<()> {
         "resources" => run_module("resources"),
         "corners" => run_module("corners"),
         "background" => run_module("background"),
+        "toggle-launcher" => toggle_module("launcher"),
         "toggle-settings" => toggle_module("settings"),
         "toggle-wifi" => toggle_module("wifi"),
         "toggle-session" => toggle_module("session"),
@@ -123,6 +125,11 @@ fn run_module(name: &str) -> Result<()> {
             Box::new(maple_modules::settings::Settings::new()),
             theme,
         ),
+        "launcher" => LayerApp::run(
+            maple_modules::launcher::spec(),
+            Box::new(maple_modules::launcher::Launcher::new()),
+            theme,
+        ),
         "wifi" => LayerApp::run(
             maple_modules::wifi::spec(),
             Box::new(maple_modules::wifi::WifiMenu::new()),
@@ -180,7 +187,10 @@ fn run_module(name: &str) -> Result<()> {
 /// Modules opened on demand from a `toggle-*` binding. They get a
 /// single-instance lock; the resident ones spawned by the supervisor do not.
 fn is_on_demand(name: &str) -> bool {
-    matches!(name, "settings" | "wifi" | "session" | "sidebar" | "resources")
+    matches!(
+        name,
+        "settings" | "wifi" | "session" | "sidebar" | "resources" | "launcher"
+    )
 }
 
 /// Take the per-module single-instance lock, taking over from a previous

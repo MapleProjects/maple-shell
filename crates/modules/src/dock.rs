@@ -48,20 +48,9 @@ impl Dock {
     }
 
     fn launch(&self, app: &DockApp) {
-        // Prefer maple-launcher's socket so the launch is isolated in app.slice.
-        let sock = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .map(|p| p.join("maple-launcher.sock"));
-        if let Some(sock) = sock {
-            if sock.exists() {
-                if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
-                    use std::io::Write;
-                    let _ = stream.write_all(format!("open {}\n", app.id).as_bytes());
-                    return;
-                }
-            }
-        }
-        // Fallback: gtk-launch / direct desktop entry.
+        // The launcher is a module of this same binary now, so the app is
+        // launched straight from the desktop entry: no socket, no external
+        // process. `gtk-launch` resolves the id and runs it in its own scope.
         let _ = Command::new("gtk-launch").arg(&app.id).spawn();
     }
 }

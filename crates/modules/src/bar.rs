@@ -1421,21 +1421,19 @@ fn activate_tray_item(service: &str, path: &str) {
     }
 }
 
-/// Toggle maple-launcher through its Unix socket, falling back to spawning it.
+/// Toggle the launcher module.
+///
+/// The launcher is part of maple-shell now: it is an on-demand module, so the
+/// toggle goes through the same `maple-shell toggle-launcher` path the keybind
+/// uses. The old standalone binary and its socket are gone.
 fn toggle_launcher() {
-    let sock = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("maple-launcher.sock"));
-    if let Some(sock) = sock {
-        if sock.exists() {
-            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
-                use std::io::Write;
-                let _ = stream.write_all(b"toggle\n");
-                return;
-            }
-        }
-    }
-    let _ = std::process::Command::new("maple-launcher").arg("toggle").spawn();
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("maple-shell"));
+    let _ = std::process::Command::new(exe)
+        .arg("toggle-launcher")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn current_hour() -> String {
