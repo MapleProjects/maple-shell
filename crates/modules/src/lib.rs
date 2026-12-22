@@ -27,6 +27,7 @@ pub mod sidebar;
 pub mod sidedock;
 pub mod wallpaper;
 pub mod wifi;
+pub mod wifi_profile;
 
 /// Number of UI modules shipped with maple-shell (shown in the About page).
 pub const MODULE_COUNT: usize = 16;

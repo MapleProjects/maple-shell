@@ -300,6 +300,14 @@ enum TextField {
     OverrideTitle,
     /// Icon name (or absolute path) for an icon override.
     OverrideIcon,
+    /// Password for the network the user just picked.
+    WifiPassword,
+    /// Fixed address of the profile being edited.
+    WifiAddress,
+    /// Gateway of the profile being edited.
+    WifiGateway,
+    /// DNS resolvers of the profile being edited.
+    WifiDns,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -368,6 +376,22 @@ enum Action {
     ToggleWifi,
     ToggleHotspot,
     ConnectWifi(String),
+    /// Submit the password typed for the pending network.
+    SubmitWifiPassword,
+    /// Close the password prompt without connecting.
+    CancelWifiPassword,
+    /// Open the settings wheel of a saved network.
+    OpenWifiProfile(String),
+    /// Close the profile editor.
+    CloseWifiProfile,
+    /// Switch the edited profile between DHCP and a fixed address.
+    ToggleWifiManual,
+    /// Toggle "connect automatically" on the edited profile.
+    ToggleWifiAutoconnect,
+    /// Save the edited profile and bring it up.
+    SaveWifiProfile,
+    /// Forget (delete) the edited profile.
+    ForgetWifiProfile,
     ConnectBt(String),
     ToggleBluetooth,
     ToggleNotifications,
@@ -411,6 +435,33 @@ enum Action {
     NudgeMonitorY(i32),
     /// Re-read the monitor list from the compositor.
     RefreshMonitors,
+}
+
+/// Result of the last Wi-Fi connection attempt, shared with the worker thread.
+///
+/// Kept apart from `maple_updater::progress`: that one drives the updates
+/// page, and a Wi-Fi message showing up there would be noise.
+fn wifi_result() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Profile read from NetworkManager by the worker thread.
+fn wifi_profile_result() -> &'static std::sync::Mutex<Option<super::wifi_profile::Profile>> {
+    static SLOT: std::sync::OnceLock<
+        std::sync::Mutex<Option<super::wifi_profile::Profile>>,
+    > = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn wifi_busy() -> &'static std::sync::atomic::AtomicBool {
+    static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &SLOT
+}
+
+fn wifi_gen() -> &'static std::sync::atomic::AtomicU64 {
+    static SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &SLOT
 }
 
 pub struct Settings {
@@ -501,8 +552,26 @@ pub struct Settings {
     sysprobe_gen: u64,
     /// True once the shell-updates page has launched its automatic check.
     shell_checked: bool,
-    /// True once the automatic Qt repair has been launched.
-    qt_repair_started: bool,
+    /// Network the user picked that needs a password before connecting.
+    wifi_pending: Option<String>,
+    /// Password typed for `wifi_pending`.
+    wifi_password: String,
+    /// True while `nmcli` is activating a connection.
+    wifi_connecting: bool,
+    /// Result of the last connection attempt, shown under the list.
+    wifi_message: Option<String>,
+    /// Last Wi-Fi worker generation painted.
+    wifi_gen_seen: u64,
+    /// Saved network whose settings wheel is open, and its edited copy.
+    wifi_profile: Option<super::wifi_profile::Profile>,
+    /// Packages the automatic Qt repair already rebuilt in this session.
+    ///
+    /// A plain "already ran" flag was wrong: updating the system bumps
+    /// `qt6-base`, which makes a NEW package stale (quickshell-git after the
+    /// 6.12.1 bump). With a flag the repair never ran again until the panel
+    /// was restarted. Tracking the names lets a new offender trigger a new
+    /// repair while the ones already fixed are not rebuilt in a loop.
+    qt_repaired: Vec<String>,
     /// Result of the last "check for shell updates" run.
     shell_update_status: Option<String>,
     /// Plan from the last check, so the panel can show what changed.
@@ -554,7 +623,13 @@ impl Settings {
             job_gen: 0,
             sysprobe_gen: 0,
             shell_checked: false,
-            qt_repair_started: false,
+            wifi_pending: None,
+            wifi_password: String::new(),
+            wifi_connecting: false,
+            wifi_message: None,
+            wifi_gen_seen: 0,
+            wifi_profile: None,
+            qt_repaired: Vec::new(),
             shell_update_status: None,
             shell_plan: None,
         }
@@ -903,6 +978,65 @@ impl Settings {
                 }
                 // The pending counts are stale now.
                 super::sysprobe::invalidate();
+            })
+            .ok();
+    }
+
+    /// Connect to a Wi-Fi network, optionally with a password.
+    ///
+    /// `nmcli dev wifi connect` blocks for several seconds while it associates
+    /// and runs DHCP, so it goes on a worker thread: the panel must stay
+    /// responsive and the click has to give feedback immediately. The result
+    /// is published through the shared progress state, which the panel polls.
+    ///
+    /// The password is passed with `password` on the command line. It is not
+    /// echoed anywhere and the process is short-lived; the alternative
+    /// (`--ask`) needs a tty the panel does not have.
+    fn start_wifi_connect(&mut self, ssid: String, password: Option<String>) {
+        if wifi_busy().swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.wifi_connecting = true;
+        self.wifi_message = Some(format!("Conectando a {ssid}…"));
+        let label = ssid.clone();
+        std::thread::Builder::new()
+            .name("maple-wifi-connect".into())
+            .spawn(move || {
+                let mut cmd = std::process::Command::new("nmcli");
+                cmd.args(["dev", "wifi", "connect", &ssid]);
+                if let Some(pw) = password {
+                    cmd.args(["password", &pw]);
+                }
+                let out = cmd.output();
+                let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+                let detail = out
+                    .as_ref()
+                    .map(|o| {
+                        let text = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        );
+                        text.lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let msg = if ok {
+                    format!("Conectado a {label}")
+                } else if detail.is_empty() {
+                    format!("No se pudo conectar a {label}")
+                } else {
+                    format!("No se pudo conectar a {label}: {detail}")
+                };
+                // The snapshot is stale now: the next frame re-reads it.
+                super::netstate::invalidate_wifi();
+                wifi_result().lock().map(|mut g| *g = Some(msg)).ok();
+                wifi_busy().store(false, std::sync::atomic::Ordering::Relaxed);
+                wifi_gen().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             })
             .ok();
     }
@@ -1678,6 +1812,26 @@ impl Module for Settings {
                     self.sysprobe_gen = probes;
                     dirty = true;
                 }
+                // The Wi-Fi worker finished: pick up its message and repaint.
+                let wgen = wifi_gen().load(std::sync::atomic::Ordering::Relaxed);
+                if wgen != self.wifi_gen_seen {
+                    self.wifi_gen_seen = wgen;
+                    self.wifi_connecting = false;
+                    self.wifi_message = wifi_result().lock().ok().and_then(|g| g.clone());
+                    // A profile read landed: adopt it if the editor is still
+                    // open for that same network.
+                    if let Some(fresh) = wifi_profile_result().lock().ok().and_then(|g| g.clone()) {
+                        if self
+                            .wifi_profile
+                            .as_ref()
+                            .map(|p| p.name == fresh.name)
+                            .unwrap_or(false)
+                        {
+                            self.wifi_profile = Some(fresh);
+                        }
+                    }
+                    dirty = true;
+                }
                 // Same for the update job: the worker publishes progress here,
                 // so the bar advances without the user moving the pointer.
                 let job = maple_updater::progress::generation();
@@ -1970,24 +2124,142 @@ impl Module for Settings {
                         Action::ConnectWifi(ssid) => {
                             // Never disconnect by clicking the active network:
                             // that silently killed the internet. Only connect.
-                            let active = std::process::Command::new("nmcli")
-                                .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
-                                .output()
-                                .map(|o| {
-                                    String::from_utf8_lossy(&o.stdout)
-                                        .lines()
-                                        .any(|l| l.starts_with("yes:") && l.ends_with(&ssid))
-                                })
-                                .unwrap_or(false);
+                            let active = super::netstate::wifi()
+                                .networks
+                                .iter()
+                                .any(|n| n.active && n.ssid == ssid);
                             if active {
-                                self.status = format!("{ssid} ya está conectada");
+                                self.wifi_message = Some(format!("{ssid} ya está conectada"));
                             } else {
-                                let _ = std::process::Command::new("nmcli")
-                                    .args(["dev", "wifi", "connect", &ssid])
-                                    .output();
-                                self.status = format!("Conectando a {ssid}…");
+                                // A secured network needs its password: `nmcli
+                                // dev wifi connect` fails with "Se necesitan
+                                // secretos" and the panel used to swallow that
+                                // error, so the click looked like it did
+                                // nothing. Ask for it instead — but ONLY when
+                                // NetworkManager has no saved profile for it.
+                                // A network already known (Localhost 5G here)
+                                // connects straight away; asking for its key
+                                // again was the bug.
+                                let secured = super::netstate::wifi()
+                                    .networks
+                                    .iter()
+                                    .find(|n| n.ssid == ssid)
+                                    .map(|n| n.secured)
+                                    .unwrap_or(false);
+                                let known = super::netstate::wifi().known.contains(&ssid);
+                                if secured && !known {
+                                    self.wifi_pending = Some(ssid);
+                                    self.wifi_password.clear();
+                                    self.focused_field = Some(TextField::WifiPassword);
+                                    self.wifi_message = None;
+                                } else {
+                                    self.start_wifi_connect(ssid, None);
+                                }
                             }
-                            super::netstate::invalidate();
+                        }
+                        Action::SubmitWifiPassword => {
+                            if let Some(ssid) = self.wifi_pending.clone() {
+                                let pw = self.wifi_password.clone();
+                                self.wifi_pending = None;
+                                self.wifi_password.clear();
+                                self.focused_field = None;
+                                self.start_wifi_connect(ssid, Some(pw));
+                            }
+                        }
+                        Action::CancelWifiPassword => {
+                            self.wifi_pending = None;
+                            self.wifi_password.clear();
+                            self.focused_field = None;
+                        }
+                        Action::OpenWifiProfile(name) => {
+                            // Read the profile on a worker: `nmcli connection
+                            // show` is a fork and the click must be instant.
+                            self.wifi_profile = Some(super::wifi_profile::Profile {
+                                name: name.clone(),
+                                method: "auto".into(),
+                                autoconnect: true,
+                                ..Default::default()
+                            });
+                            self.focused_field = None;
+                            std::thread::Builder::new()
+                                .name("maple-wifi-profile".into())
+                                .spawn(move || {
+                                    if let Some(p) = super::wifi_profile::read(&name) {
+                                        wifi_profile_result()
+                                            .lock()
+                                            .map(|mut g| *g = Some(p))
+                                            .ok();
+                                        wifi_gen()
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                })
+                                .ok();
+                        }
+                        Action::CloseWifiProfile => {
+                            self.wifi_profile = None;
+                            self.focused_field = None;
+                        }
+                        Action::ToggleWifiManual => {
+                            if let Some(p) = self.wifi_profile.as_mut() {
+                                p.method = if p.is_manual() {
+                                    "auto".into()
+                                } else {
+                                    "manual".into()
+                                };
+                            }
+                        }
+                        Action::ToggleWifiAutoconnect => {
+                            if let Some(p) = self.wifi_profile.as_mut() {
+                                p.autoconnect = !p.autoconnect;
+                            }
+                        }
+                        Action::SaveWifiProfile => {
+                            if let Some(p) = self.wifi_profile.clone() {
+                                self.focused_field = None;
+                                self.wifi_message = Some(format!("Aplicando {}…", p.name));
+                                std::thread::Builder::new()
+                                    .name("maple-wifi-save".into())
+                                    .spawn(move || {
+                                        let msg = match super::wifi_profile::write(&p) {
+                                            Ok(()) => match super::wifi_profile::connect(&p.name) {
+                                                Ok(()) => format!("{} conectada", p.name),
+                                                Err(e) => {
+                                                    format!("Guardado, pero no conectó: {e}")
+                                                }
+                                            },
+                                            Err(e) => format!("No se pudo guardar: {e}"),
+                                        };
+                                        super::netstate::invalidate_wifi();
+                                        wifi_result().lock().map(|mut g| *g = Some(msg)).ok();
+                                        wifi_gen().fetch_add(
+                                            1,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    })
+                                    .ok();
+                            }
+                        }
+                        Action::ForgetWifiProfile => {
+                            if let Some(p) = self.wifi_profile.clone() {
+                                self.wifi_profile = None;
+                                self.focused_field = None;
+                                self.wifi_message = Some(format!("Olvidando {}…", p.name));
+                                std::thread::Builder::new()
+                                    .name("maple-wifi-forget".into())
+                                    .spawn(move || {
+                                        let msg = match super::wifi_profile::forget(&p.name) {
+                                            Ok(()) => format!("{} olvidada", p.name),
+                                            Err(e) => format!("No se pudo olvidar: {e}"),
+                                        };
+                                        super::netstate::invalidate_wifi();
+                                        wifi_result().lock().map(|mut g| *g = Some(msg)).ok();
+                                        wifi_gen().fetch_add(
+                                            1,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    })
+                                    .ok();
+                            }
                         }
                         Action::ConnectBt(mac) => {
                             let _ = std::process::Command::new("bluetoothctl")
@@ -2272,13 +2544,68 @@ impl Module for Settings {
                 // A focused text field swallows keys: Escape only blurs it, so
                 // typing never closes the whole panel by accident.
                 if let Some(field) = self.focused_field {
+                    // Enter submits the Wi-Fi password instead of just
+                    // blurring the field: typing the key and pressing Enter is
+                    // the whole point of the prompt.
+                    if matches!(keysym, Keysym::Return | Keysym::KP_Enter)
+                        && field == TextField::WifiPassword
+                    {
+                        if let Some(ssid) = self.wifi_pending.clone() {
+                            let pw = self.wifi_password.clone();
+                            self.wifi_pending = None;
+                            self.wifi_password.clear();
+                            self.focused_field = None;
+                            if !pw.is_empty() {
+                                self.start_wifi_connect(ssid, Some(pw));
+                            }
+                        }
+                        return Flow::Redraw;
+                    }
+                    // The profile fields edit the copy held in `wifi_profile`,
+                    // so the change is only applied when the user saves.
+                    if let Some(profile) = self.wifi_profile.as_mut() {
+                        let target = match field {
+                            TextField::WifiAddress => Some(&mut profile.addresses),
+                            TextField::WifiGateway => Some(&mut profile.gateway),
+                            TextField::WifiDns => Some(&mut profile.dns),
+                            _ => None,
+                        };
+                        if let Some(buf) = target {
+                            match keysym {
+                                Keysym::Escape => self.focused_field = None,
+                                Keysym::BackSpace => {
+                                    buf.pop();
+                                }
+                                Keysym::Return | Keysym::KP_Enter => {
+                                    self.focused_field = None;
+                                }
+                                _ => {
+                                    if let Some(ch) = keysym.key_char() {
+                                        if !ch.is_control() {
+                                            buf.push(ch);
+                                        }
+                                    }
+                                }
+                            }
+                            return Flow::Redraw;
+                        }
+                    }
                     let buf = match field {
                         TextField::OverrideTitle => &mut self.override_title,
                         TextField::OverrideIcon => &mut self.override_icon,
+                        TextField::WifiPassword => &mut self.wifi_password,
+                        // Handled above; unreachable when the editor is open.
+                        TextField::WifiAddress
+                        | TextField::WifiGateway
+                        | TextField::WifiDns => &mut self.wifi_password,
                     };
                     match keysym {
                         Keysym::Escape => {
                             self.focused_field = None;
+                            if field == TextField::WifiPassword {
+                                self.wifi_pending = None;
+                                self.wifi_password.clear();
+                            }
                         }
                         Keysym::BackSpace => {
                             buf.pop();
@@ -2969,7 +3296,17 @@ impl Settings {
                 theme.colors.primary,
             );
         }
-        let text = if value.is_empty() { placeholder } else { value };
+        // A password field shows dots, never the key itself: the panel is
+        // often on a shared screen.
+        let masked;
+        let text = if value.is_empty() {
+            placeholder
+        } else if field == TextField::WifiPassword {
+            masked = "•".repeat(value.chars().count());
+            &masked
+        } else {
+            value
+        };
         let alpha = if value.is_empty() { 0.45 } else { 1.0 };
         draw_text(
             cr,
@@ -3120,16 +3457,165 @@ impl Settings {
             Action::ToggleHotspot,
         );
 
+        // --- Password prompt for the network the user picked ---
+        //
+        // A secured network cannot be joined without its key: `nmcli dev wifi
+        // connect` answers "Se necesitan secretos" and the panel used to
+        // swallow that, so tapping a network looked like it did nothing.
+        if let Some(ssid) = self.wifi_pending.clone() {
+            cy += self.s(6.0);
+            cy = self.section_label(cr, theme, x, cy, w, &format!("Contraseña de {ssid}"));
+            cy = self.draw_text_field(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Contraseña de la red",
+                &self.wifi_password.clone(),
+                TextField::WifiPassword,
+            );
+            cy = self.draw_button(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Conectar",
+                "wifi",
+                !self.wifi_password.is_empty(),
+                Action::SubmitWifiPassword,
+            );
+            cy = self.draw_button_secondary(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Cancelar",
+                "close",
+                true,
+                Action::CancelWifiPassword,
+            );
+        }
+
+        // --- Connection status ---
+        if let Some(msg) = self.wifi_message.clone() {
+            cy += self.s(4.0);
+            cy = self.draw_info(cr, theme, x, cy, w, &msg);
+        }
+
+        // --- Editor of a saved network ---
+        //
+        // The gear next to a saved network opens this: DHCP or a fixed
+        // address, custom DNS and whether it connects on its own. Saving
+        // applies the profile and brings the link up, so the user does not
+        // have to go back and tap the network again.
+        if let Some(profile) = self.wifi_profile.clone() {
+            cy += self.s(6.0);
+            cy = self.section_label(cr, theme, x, cy, w, &format!("Ajustes de {}", profile.name));
+
+            cy = self.draw_toggle(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Conectar automáticamente",
+                profile.autoconnect,
+                Action::ToggleWifiAutoconnect,
+            );
+            cy = self.draw_toggle(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "IP manual (desactivado = DHCP)",
+                profile.is_manual(),
+                Action::ToggleWifiManual,
+            );
+
+            if profile.is_manual() {
+                cy = self.draw_text_field(
+                    cr,
+                    theme,
+                    x,
+                    cy,
+                    w,
+                    "Dirección (192.168.1.50/24)",
+                    &profile.addresses.clone(),
+                    TextField::WifiAddress,
+                );
+                cy = self.draw_text_field(
+                    cr,
+                    theme,
+                    x,
+                    cy,
+                    w,
+                    "Puerta de enlace (192.168.1.1)",
+                    &profile.gateway.clone(),
+                    TextField::WifiGateway,
+                );
+            }
+            cy = self.draw_text_field(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "DNS (1.1.1.1,8.8.8.8)",
+                &profile.dns.clone(),
+                TextField::WifiDns,
+            );
+
+            cy = self.draw_button(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Guardar y conectar",
+                "wifi",
+                true,
+                Action::SaveWifiProfile,
+            );
+            cy = self.draw_button_secondary(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Olvidar esta red",
+                "delete",
+                true,
+                Action::ForgetWifiProfile,
+            );
+            cy = self.draw_button_secondary(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Cerrar",
+                "close",
+                true,
+                Action::CloseWifiProfile,
+            );
+        }
+
         if net.wifi_on {
             cy = self.section_label(cr, theme, x, cy, w, "Redes disponibles");
             if net.networks.is_empty() {
                 cy = self.draw_info(cr, theme, x, cy, w, "Sin redes detectadas");
             }
             for n in &net.networks {
+                let saved = net.known.iter().any(|k| k == &n.ssid);
                 cy = self.draw_net_row(
                     cr, theme, x, cy, w,
                     &n.ssid, n.signal, n.secured, n.active,
                     Action::ConnectWifi(n.ssid.clone()),
+                    saved,
                 );
             }
         }
@@ -3163,9 +3649,11 @@ impl Settings {
                     .rssi
                     .map(|r| ((r + 100).clamp(0, 60) * 100 / 60) as u8)
                     .unwrap_or(0);
+                // Bluetooth devices have no NetworkManager profile, so no gear.
                 cy = self.draw_net_row(
                     cr, theme, x, cy, w, &d.name, signal, false, d.connected,
                     Action::ConnectBt(d.mac.clone()),
+                    false,
                 );
             }
         }
@@ -3237,15 +3725,33 @@ impl Settings {
         secured: bool,
         active: bool,
         action: Action,
+        saved: bool,
     ) -> f64 {
         let row_h = self.s(44.0);
         let hover = self.hover_for(&action);
+        // The active row used to be painted with a full `primary_container`
+        // fill, which is a saturated blue: the SSID on top of it was barely
+        // readable. A tinted wash of the same colour keeps the "this is the
+        // one you are on" cue without drowning the text.
         let bg = if active {
-            theme.colors.primary_container
+            theme.colors.primary_container.with_alpha(0.35)
         } else {
             self.card_bg(theme, 1)
         };
         fill_rounded(cr, x, y, w, row_h, theme.rounding.small as f64, bg);
+        if active {
+            // A thin accent bar on the left marks the connected network
+            // instead of filling the whole row with colour.
+            fill_rounded(
+                cr,
+                x,
+                y + self.s(8.0),
+                self.s(3.0),
+                row_h - self.s(16.0),
+                self.s(1.5),
+                theme.colors.primary,
+            );
+        }
         if hover > 0.002 {
             fill_rounded(
                 cr,
@@ -3258,12 +3764,61 @@ impl Settings {
             );
         }
 
-        let fg = if active {
-            theme.colors.on_primary_container
-        } else {
-            theme.colors.on_layer1
-        };
-        draw_icon(cr, theme, "wifi", self.s(16.0), fg, 0.9, x + self.s(18.0), y + row_h / 2.0);
+        let fg = theme.colors.on_layer1;
+
+        // --- Gear for a saved network, on the LEFT with a divider ---
+        //
+        // Only saved networks have settings to edit: an unsaved one has no
+        // profile yet, so a gear there would open an empty editor.
+        let mut text_x = x + self.s(36.0);
+        if saved {
+            let gear_w = self.s(34.0);
+            let gear_action = Action::OpenWifiProfile(name.to_string());
+            let gear_hover = self.hover_for(&gear_action);
+            if gear_hover > 0.002 {
+                fill_rounded(
+                    cr,
+                    x + self.s(4.0),
+                    y + self.s(6.0),
+                    gear_w - self.s(4.0),
+                    row_h - self.s(12.0),
+                    theme.rounding.small as f64,
+                    self.state_layer(theme, gear_hover),
+                );
+            }
+            draw_icon(
+                cr,
+                theme,
+                "settings",
+                self.s(15.0),
+                theme.colors.on_layer1,
+                0.75,
+                x + self.s(4.0) + (gear_w - self.s(4.0)) / 2.0,
+                y + row_h / 2.0,
+            );
+            self.hits.push(Hit {
+                x: x + self.s(4.0),
+                y,
+                w: gear_w - self.s(4.0),
+                h: row_h,
+                action: gear_action,
+            });
+            // Section divider between the gear and the network itself.
+            fill_rounded(
+                cr,
+                x + gear_w + self.s(2.0),
+                y + self.s(10.0),
+                self.s(1.0),
+                row_h - self.s(20.0),
+                0.5,
+                theme.colors.outline_variant.with_alpha(0.5),
+            );
+            // Leave room for the wifi glyph between the divider and the label:
+            // the gear, the divider and the icon must not overlap.
+            text_x = x + gear_w + self.s(30.0);
+        }
+
+        draw_icon(cr, theme, "wifi", self.s(16.0), fg, 0.9, text_x - self.s(18.0), y + row_h / 2.0);
         draw_text(
             cr,
             name,
@@ -3272,9 +3827,9 @@ impl Settings {
             pango::Weight::Medium,
             fg,
             1.0,
-            x + self.s(36.0),
+            text_x,
             y + self.s(12.0),
-            Some(w - self.s(110.0)),
+            Some(w - (text_x - x) - self.s(74.0)),
             true,
         );
         // Signal strength + lock on the right.
@@ -3297,7 +3852,18 @@ impl Settings {
         if secured {
             draw_icon(cr, theme, "lock", self.s(13.0), fg, 0.6, x + w - self.s(24.0), y + row_h / 2.0);
         }
-        self.hits.push(Hit { x, y, w, h: row_h, action });
+        // The row's own hit must NOT cover the gear: `hit()` scans the list in
+        // reverse, so a full-width row hit registered after the gear's stole
+        // every click on it and the gear opened a connection instead of the
+        // editor.
+        let row_x = if saved { x + self.s(38.0) } else { x };
+        self.hits.push(Hit {
+            x: row_x,
+            y,
+            w: w - (row_x - x),
+            h: row_h,
+            action,
+        });
         y + row_h + self.s(4.0)
     }
 
@@ -4120,8 +4686,16 @@ impl Settings {
         // avisa de que está trabajando y de que no hay que reiniciar.
         let stale = super::sysprobe::stale_qt_packages();
         let qt_ready = super::sysprobe::qt_ready();
-        if qt_ready && !stale.is_empty() && !progress.busy() && !self.qt_repair_started {
-            self.qt_repair_started = true;
+        // Only packages not already rebuilt in this session: a system update
+        // bumps qt6-base and makes a new one stale, and that one must be
+        // repaired too.
+        let pending: Vec<String> = stale
+            .iter()
+            .filter(|n| !self.qt_repaired.contains(n))
+            .cloned()
+            .collect();
+        if qt_ready && !pending.is_empty() && !progress.busy() {
+            self.qt_repaired.extend(pending.iter().cloned());
             self.start_qt_repair();
         }
         let qt_running = progress.running
@@ -4255,9 +4829,51 @@ impl Settings {
         enabled: bool,
         action: Action,
     ) -> f64 {
+        self.draw_button_styled(cr, theme, x, y, w, label, icon, enabled, action, true)
+    }
+
+    /// Secondary button: outlined instead of filled, so a dialog has ONE
+    /// primary action. Painting "Cancelar" with the primary colour made it
+    /// look like the thing to press.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button_secondary(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        label: &str,
+        icon: &str,
+        enabled: bool,
+        action: Action,
+    ) -> f64 {
+        self.draw_button_styled(cr, theme, x, y, w, label, icon, enabled, action, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button_styled(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        label: &str,
+        icon: &str,
+        enabled: bool,
+        action: Action,
+        primary: bool,
+    ) -> f64 {
         let h = self.s(44.0);
         let hover = if enabled { self.hover_for(&action) } else { 0.0 };
-        let bg = if !enabled {
+        let bg = if !primary {
+            if hover > 0.002 {
+                theme.colors.layer2_hover
+            } else {
+                self.card_bg(theme, 2)
+            }
+        } else if !enabled {
             theme.colors.layer2_disabled
         } else if hover > 0.002 {
             theme.colors.primary_hover
@@ -4265,7 +4881,21 @@ impl Settings {
             theme.colors.primary
         };
         fill_rounded(cr, x, y, w, h, theme.rounding.small as f64, bg);
-        let fg = if enabled {
+        if !primary {
+            stroke_rounded(
+                cr,
+                x,
+                y,
+                w,
+                h,
+                theme.rounding.small as f64,
+                1.0,
+                theme.colors.outline_variant,
+            );
+        }
+        let fg = if !primary {
+            theme.colors.on_layer2
+        } else if enabled {
             theme.colors.on_primary
         } else {
             theme.colors.on_layer2_disabled

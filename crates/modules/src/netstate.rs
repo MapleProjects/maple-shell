@@ -55,6 +55,13 @@ pub struct WifiState {
     pub wifi_on: bool,
     pub hotspot_on: bool,
     pub networks: Vec<WifiNetwork>,
+    /// SSIDs NetworkManager already has a saved profile for.
+    ///
+    /// A saved network connects without asking for its key again; the panel
+    /// used to prompt for the password of every WPA2 network, including the
+    /// ones already known, so tapping "Localhost 5G" opened a password box
+    /// instead of connecting.
+    pub known: Vec<String>,
     /// `tipo · estado · conexión` lines for the active-connections summary.
     pub active_connections: Vec<String>,
 }
@@ -185,6 +192,18 @@ fn read_wifi() -> WifiState {
                 secured: !parts[3].trim().is_empty() && parts[3].trim() != "--",
                 active: parts[0].trim() == "*",
             });
+        }
+    }
+
+    // --- Saved profiles ---
+    //
+    // `nmcli -t -f NAME,TYPE connection show` lists every profile; the
+    // wireless ones are the networks this machine can join without a key.
+    let out = run("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]);
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 2 && parts[1].trim() == "802-11-wireless" {
+            st.known.push(parts[0].trim().to_string());
         }
     }
 

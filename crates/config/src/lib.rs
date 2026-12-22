@@ -393,14 +393,68 @@ impl Default for SettingsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
-    /// Path to the maple-launcher binary; the bar's launcher button invokes it.
-    pub binary: String,
-    pub socket: Option<String>,
+    /// How many results the list shows at most.
+    pub max_shown: usize,
+    /// Prefix that switches the launcher into command mode (`>calc 2+2`).
+    pub action_prefix: String,
+    /// Prefix for field-scoped app search (`:i firefox`).
+    pub special_prefix: String,
+    /// Accept `ctrl+j` / `ctrl+k` as down / up, like vim.
+    pub vim_keybinds: bool,
+    /// Offer the destructive actions (reboot, shutdown, logout, suspend).
+    pub enable_dangerous_actions: bool,
+    /// Terminal used for entries with `Terminal=true`.
+    pub terminal: Vec<String>,
+    /// Folder scanned by the `>wallpaper` action.
+    pub wallpaper_dir: Option<String>,
+    /// Apps pinned to the top of the list, by desktop id.
+    pub favourite_apps: Vec<String>,
+    /// Desktop ids that never show up.
+    pub hidden_apps: Vec<String>,
+    /// Extra commands offered in `>` mode.
+    pub custom_actions: Vec<LauncherActionConfig>,
+}
+
+/// One user-defined launcher action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherActionConfig {
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    /// Command to run. `["autocomplete", "calc"]` makes it a sub-mode instead.
+    pub command: Vec<String>,
+    pub enabled: bool,
+    pub dangerous: bool,
+}
+
+impl Default for LauncherActionConfig {
+    fn default() -> Self {
+        LauncherActionConfig {
+            name: String::new(),
+            description: String::new(),
+            icon: "play_arrow".into(),
+            command: Vec::new(),
+            enabled: true,
+            dangerous: false,
+        }
+    }
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
-        LauncherConfig { binary: "maple-launcher".into(), socket: None }
+        LauncherConfig {
+            max_shown: 10,
+            action_prefix: ">".into(),
+            special_prefix: ":".into(),
+            vim_keybinds: false,
+            enable_dangerous_actions: false,
+            terminal: vec!["tilix".into()],
+            wallpaper_dir: None,
+            favourite_apps: Vec::new(),
+            hidden_apps: Vec::new(),
+            custom_actions: Vec::new(),
+        }
     }
 }
 
