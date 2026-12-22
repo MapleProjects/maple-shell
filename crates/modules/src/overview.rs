@@ -128,7 +128,7 @@ impl Module for Overview {
         let sb_h = theme.px(52.0);
         let sb_x = (w - sb_w) / 2.0;
         let sb_y = theme.px(48.0);
-        fill_rounded(cr, sb_x, sb_y, sb_w, sb_h, theme.rounding.large as f64, theme.colors.layer1_base);
+        fill_rounded(cr, sb_x, sb_y, sb_w, sb_h, theme.rounding.large as f64, theme.surface_for("overview", 1));
         draw_icon(cr, theme, "search", theme.px(20.0), theme.colors.on_layer1, 0.7, sb_x + theme.px(26.0), sb_y + sb_h / 2.0);
         let placeholder = if self.query.is_empty() { "Buscar ventanas, portapapeles…" } else { &self.query };
         draw_text(

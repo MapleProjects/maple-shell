@@ -461,6 +461,31 @@ impl Theme {
             .unwrap_or(self.transparency.effective_content())
     }
 
+    /// Background colour for one layer of a component, with the effective
+    /// transparency already applied.
+    ///
+    /// This is the ONE way a module must paint a surface. The `layer*_base`
+    /// tokens are always opaque, so a module that paints them directly ignores
+    /// both the global transparency slider and the per-component one — which is
+    /// exactly why the setting looked like it did nothing on the polkit dialog,
+    /// the overview search bar, the lock field and the resources panel while
+    /// the rest of the shell followed it.
+    ///
+    /// `name` is the component key (`bar`, `sidebar`, `settings`…), or any name
+    /// that is not in [`COMPONENTS`] to mean "global": `transparency_for`
+    /// falls back to the global content transparency for those.
+    pub fn surface_for(&self, name: &str, layer: u8) -> Rgba {
+        let t = self.transparency_for(name).clamp(0.0, 1.0);
+        let base = match layer {
+            0 => self.colors.layer0_base,
+            1 => self.colors.layer1_base,
+            2 => self.colors.layer2_base,
+            3 => self.colors.layer3_base,
+            _ => self.colors.layer4_base,
+        };
+        base.with_alpha(1.0 - t)
+    }
+
     /// Whether a component is enabled.
     pub fn enabled_for(&self, name: &str) -> bool {
         self.components.get(name).map(|c| c.enabled).unwrap_or(true)
@@ -591,6 +616,40 @@ mod tests {
         let t = Theme::from_personalization(&p);
         // 2.0 master x 1.5 own = 3.0, clamped to 2.0.
         assert!((t.component_scale("dock") - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn surface_for_applies_the_effective_transparency() {
+        let mut p = Personalization::default();
+        p.transparency_global = true;
+        p.transparency.content_transparency = 0.6;
+        let t = Theme::from_personalization(&p);
+        // Every component must follow the global slider, and the base tokens
+        // stay opaque so a module that paints them directly is the bug.
+        for name in COMPONENTS {
+            let s = t.surface_for(name, 1);
+            assert!(
+                (s.a - 0.4).abs() < 1e-5,
+                "{name}: expected alpha 0.4, got {}",
+                s.a
+            );
+        }
+        assert!((t.colors.layer1_base.a - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn surface_for_honours_a_component_override() {
+        let mut p = Personalization::default();
+        p.transparency_global = false;
+        p.transparency.content_transparency = 0.9;
+        p.components.insert(
+            "bar".into(),
+            ComponentOverride { transparency: Some(0.25), ..Default::default() },
+        );
+        let t = Theme::from_personalization(&p);
+        assert!((t.surface_for("bar", 0).a - 0.75).abs() < 1e-5);
+        // A component without an override keeps the global value.
+        assert!((t.surface_for("dock", 0).a - 0.1).abs() < 1e-5);
     }
 
     #[test]

@@ -255,8 +255,7 @@ impl Module for Sidebar {
         // moving it changed nothing. `transparency_for` resolves the effective
         // value (component override when the global switch is off, global
         // otherwise) and we apply it on top of the base colour.
-        let effective_t = theme.transparency_for("sidebar").clamp(0.0, 1.0);
-        let bg = theme.colors.layer0_base.with_alpha(1.0 - effective_t);
+        let bg = theme.surface_for("sidebar", 0);
         // Same shadow and edge as the settings panel: one visual language for
         // every floating surface of the shell.
         maple_core::render::paint_shadow(

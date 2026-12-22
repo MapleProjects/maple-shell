@@ -67,7 +67,7 @@ impl Module for Polkit {
         let dx = (w - dw) / 2.0;
         let dy = (h - dh) / 2.0;
         let radius = theme.rounding.large as f64;
-        fill_rounded(cr, dx, dy, dw, dh, radius, theme.colors.layer1_base);
+        fill_rounded(cr, dx, dy, dw, dh, radius, theme.surface_for("polkit", 1));
 
         // Header.
         draw_icon(cr, theme, "admin_panel_settings", theme.px(28.0), theme.colors.primary, 1.0, dx + theme.px(34.0), dy + theme.px(34.0));
@@ -105,7 +105,7 @@ impl Module for Polkit {
         let fy = dy + theme.px(110.0);
         let fw = dw - theme.px(48.0);
         let fh = theme.px(44.0);
-        fill_rounded(cr, fx, fy, fw, fh, theme.rounding.small as f64, theme.colors.layer2_base);
+        fill_rounded(cr, fx, fy, fw, fh, theme.rounding.small as f64, theme.surface_for("polkit", 2));
         let masked: String = "•".repeat(self.password.chars().count());
         draw_text(
             cr,
@@ -151,7 +151,7 @@ impl Module for Polkit {
         let bh = theme.px(36.0);
         let by = dy + dh - bh - theme.px(20.0);
         let cancel_x = dx + dw - bw * 2.0 - theme.px(32.0);
-        fill_rounded(cr, cancel_x, by, bw, bh, theme.rounding.small as f64, theme.colors.layer2_base);
+        fill_rounded(cr, cancel_x, by, bw, bh, theme.rounding.small as f64, theme.surface_for("polkit", 2));
         let (cw, ch) = measure_text("Cancelar", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium);
         draw_text(cr, "Cancelar", &theme.fonts.family.main, theme.fonts.size.small as f64, pango::Weight::Medium, theme.colors.on_layer2, 1.0, cancel_x + (bw - cw) / 2.0, by + (bh - ch) / 2.0, None, false);
 

@@ -125,7 +125,7 @@ impl Module for Dock {
             w - margin * 2.0,
             h - margin * 2.0,
             radius,
-            theme.colors.layer0,
+            theme.surface_for("dock", 0),
         );
 
         let icon = self.config.icon_size as f64;

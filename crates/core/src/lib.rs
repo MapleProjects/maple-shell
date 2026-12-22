@@ -287,6 +287,14 @@ struct ActiveSurface {
     /// every frame (which makes the compositor emit Leave/Enter and cancels
     /// any drag in progress).
     last_input_region: Option<String>,
+    /// Last exclusive zone sent to the compositor, so `apply_geometry` can skip
+    /// the `set_size` + `commit` round-trip when nothing changed.
+    last_zone: Option<i32>,
+    /// True while a `wl_surface.frame` callback is outstanding: the compositor
+    /// has not yet presented the last buffer, so painting again would only
+    /// queue work the display cannot show. This is what paces a drag to the
+    /// monitor refresh instead of letting the event loop spin at 1000 Hz.
+    awaiting_frame: bool,
 }
 
 /// The runtime that drives a [`Module`] on Wayland.
@@ -344,6 +352,17 @@ impl LayerApp {
                 if let channel::Event::Msg(msg) = ev {
                     // Live theme reload: rebuild tokens and notify the module.
                     if msg.topic == "theme.changed" {
+                        // A module that publishes a theme change already has the
+                        // new theme applied locally (the settings panel does it
+                        // on every slider frame). Feeding the message back to it
+                        // cost a second full draw plus a layer-surface commit per
+                        // drag frame, which is what made the sliders trail the
+                        // cursor. `source` carries the publisher's component
+                        // name, so the echo is dropped here.
+                        let own = app.spec.name.strip_prefix("maple-").unwrap_or(app.spec.name);
+                        if msg.payload.get("source").and_then(|s| s.as_str()) == Some(own) {
+                            return;
+                        }
                         // A preview carries the personalization inline so every
                         // module can repaint with the value under the pointer.
                         // Reloading from disk here was the reason nothing
@@ -495,6 +514,12 @@ impl LayerApp {
 
         while !app.exit {
             event_loop.dispatch(None, &mut app)?;
+            // Paint ONCE per event-loop wakeup, after every event of the batch
+            // has been consumed. Painting inside the handlers painted once per
+            // event: a 1000 Hz mouse delivers ~20 motions per wakeup, so a
+            // single drag frame cost 20 full draws (~5 ms each) and the queue
+            // grew faster than it drained — the slider trailed the cursor.
+            app.flush();
         }
         Ok(())
     }
@@ -505,11 +530,21 @@ impl LayerApp {
         }
         match flow {
             Flow::Idle => {}
-            Flow::Redraw => {
-                self.needs_redraw = true;
-                self.draw();
-            }
+            // Mark dirty and let `flush` paint once the whole batch of events
+            // has been consumed. Painting here painted once PER EVENT: with a
+            // 1000 Hz mouse a single Wayland batch carried ~20 motions, so one
+            // drag frame cost 20 full draws (~4 ms each, 80 ms of blocking)
+            // inside the event loop. That is what made the sliders feel like
+            // they were lagging behind the cursor.
+            Flow::Redraw => self.needs_redraw = true,
             Flow::Exit => self.exit = true,
+        }
+    }
+
+    /// Paint once if anything in the batch asked for a redraw.
+    fn flush(&mut self) {
+        if self.needs_redraw {
+            self.draw();
         }
     }
 
@@ -534,6 +569,20 @@ impl LayerApp {
                 .module
                 .surface_size_for(&self.theme, &surf.output_name)
                 .unwrap_or((self.spec.width, self.spec.height, self.spec.exclusive_zone));
+            // Only talk to the compositor when something actually changed.
+            // `set_size` + `commit` on every theme.changed (which fires on every
+            // slider frame) forced a configure round-trip per drag frame and
+            // made the sliders feel like they were catching up with the cursor.
+            let size_changed = match (w, h) {
+                (Some(nw), Some(nh)) => nw != surf.width || nh != surf.height,
+                (Some(nw), None) => nw != surf.width,
+                (None, Some(nh)) => nh != surf.height,
+                (None, None) => false,
+            };
+            if !size_changed && surf.last_zone == Some(zone) {
+                continue;
+            }
+            surf.last_zone = Some(zone);
             surf.layer.set_exclusive_zone(zone);
             // wlr-layer-shell: 0 means "let the compositor decide" for that axis.
             surf.layer.set_size(w.unwrap_or(0), h.unwrap_or(0));
@@ -543,12 +592,6 @@ impl LayerApp {
             surf.full_clear = true;
             // Keep the current configure when the size is unchanged: waiting for
             // a configure that will never arrive froze the surface.
-            let size_changed = match (w, h) {
-                (Some(nw), Some(nh)) => nw != surf.width || nh != surf.height,
-                (Some(nw), None) => nw != surf.width,
-                (None, Some(nh)) => nh != surf.height,
-                (None, None) => false,
-            };
             if size_changed {
                 surf.configured = false;
             }
@@ -629,6 +672,8 @@ impl LayerApp {
             output,
             output_name,
             last_input_region: None,
+            last_zone: None,
+            awaiting_frame: false,
         });
     }
 
@@ -638,10 +683,26 @@ impl LayerApp {
         if std::env::var_os("MAPLE_PROFILE").is_some() {
             eprintln!("[draw] surfaces={}", self.surfaces.len());
         }
+        let mut skipped = false;
         for i in 0..self.surfaces.len() {
+            // A surface whose previous buffer has not been presented yet is
+            // skipped: the redraw stays pending and `frame()` paints it as soon
+            // as the compositor is ready. Without this the module painted once
+            // per pointer event, faster than the display could show it, and the
+            // slider visibly trailed the cursor.
+            if self.surfaces[i].awaiting_frame {
+                skipped = true;
+                continue;
+            }
             self.draw_surface(i);
         }
-        self.needs_redraw = false;
+        // Only clear the request when every surface was actually painted. If
+        // one was skipped the request stays pending for `frame()` — but it must
+        // NOT be re-armed here, or the callback would trigger another draw
+        // forever and the module would spin at hundreds of frames per second.
+        if !skipped {
+            self.needs_redraw = false;
+        }
     }
 
     fn draw_surface(&mut self, idx: usize) {
@@ -706,7 +767,11 @@ impl LayerApp {
             let tm = std::time::Instant::now();
             self.module.draw(&cr, &self.theme, size);
             if std::env::var_os("MAPLE_PROFILE").is_some() {
-                eprintln!("[mod] {}us", tm.elapsed().as_micros());
+                eprintln!(
+                    "[mod] t={} {}us",
+                    now_us(),
+                    tm.elapsed().as_micros()
+                );
             }
         }
 
@@ -719,6 +784,11 @@ impl LayerApp {
         let region = self.module.input_region(&self.theme, size);
         let region_key = format!("{region:?}");
         if surf.last_input_region.as_deref() == Some(region_key.as_str()) {
+            // Same commit path as below: the frame callback has to be part of
+            // this commit or the pacing never starts.
+            let wl_surf = surf.layer.wl_surface().clone();
+            wl_surf.frame(&self.qh, wl_surf.clone());
+            surf.awaiting_frame = true;
             surf.layer.commit();
             if std::env::var_os("MAPLE_PROFILE").is_some() {
                 eprintln!("[frame-fast] draw={}us", t0.elapsed().as_micros());
@@ -748,6 +818,14 @@ impl LayerApp {
             }
         }
 
+        // Ask the compositor to tell us when this buffer is on screen. The
+        // request must be part of the SAME commit as the buffer attach, so it
+        // goes before `commit()`; asking after it never fires. The next paint
+        // waits for that callback, which paces the module to the monitor
+        // refresh rate instead of the input event rate.
+        let wl_surf = surf.layer.wl_surface().clone();
+        wl_surf.frame(&self.qh, wl_surf.clone());
+        surf.awaiting_frame = true;
         surf.layer.commit();
         if std::env::var_os("MAPLE_PROFILE").is_some() {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -817,7 +895,22 @@ impl CompositorHandler for LayerApp {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        // The compositor presented the last buffer: paint whatever was left
+        // pending while we were waiting.
+        if let Some(idx) = self.surface_index(surface) {
+            self.surfaces[idx].awaiting_frame = false;
+        }
+        if self.needs_redraw {
+            self.draw();
+        }
+    }
 
     fn surface_enter(
         &mut self,
@@ -1063,6 +1156,12 @@ impl PointerHandler for LayerApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        // One motion event is delivered to the module for the whole batch, with
+        // the LAST position the compositor reported. Sending all of them made
+        // the settings panel repaint once per motion, which is what made a
+        // slider drag trail behind the cursor.
+        let mut motion_coalesced = false;
+        let mut last_motion = (0.0, 0.0);
         for event in events {
             // Tell the module which output this pointer event belongs to, so a
             // multi-output module can scope hover state to the screen the mouse
@@ -1098,7 +1197,12 @@ impl PointerHandler for LayerApp {
                 }
                 PointerEventKind::Motion { .. } => {
                     if std::env::var_os("MAPLE_PROFILE").is_some() {
-                        eprintln!("[motion] x={} y={}", event.position.0, event.position.1);
+                        eprintln!(
+                            "[motion] t={} x={} y={}",
+                            now_us(),
+                            event.position.0,
+                            event.position.1
+                        );
                     }
                     // Drop the spurious (1,1) motions the compositor emits
                     // between real ones: they cancel in-progress drags.
@@ -1106,11 +1210,14 @@ impl PointerHandler for LayerApp {
                         continue;
                     }
                     self.pointer_pos = event.position;
-                    let flow = self.module.event(
-                        ModuleEvent::PointerMove(event.position.0, event.position.1),
-                        &self.theme,
-                    );
-                    self.apply_flow(flow);
+                    // Coalesce: the compositor delivers a whole batch of
+                    // motions in one `pointer_frame` call (a 1000 Hz mouse
+                    // produces ~20 per frame). The module only needs to see the
+                    // LAST position of the batch; feeding it every one made it
+                    // apply 20 slider steps and paint 20 frames per batch.
+                    motion_coalesced = true;
+                    last_motion = event.position;
+                    continue;
                 }
                 PointerEventKind::Leave { .. } => {
                     let flow = self.module.event(ModuleEvent::PointerLeave, &self.theme);
@@ -1148,6 +1255,13 @@ impl PointerHandler for LayerApp {
                 }
             }
         }
+        if motion_coalesced {
+            let flow = self.module.event(
+                ModuleEvent::PointerMove(last_motion.0, last_motion.1),
+                &self.theme,
+            );
+            self.apply_flow(flow);
+        }
     }
 }
 
@@ -1172,6 +1286,14 @@ delegate_keyboard!(LayerApp);
 delegate_pointer!(LayerApp);
 delegate_layer!(LayerApp);
 delegate_registry!(LayerApp);
+
+/// Microseconds since the process started, for the MAPLE_PROFILE traces.
+/// Lets a `[motion]` be matched with the `[mod]` frame it produced, which is
+/// the only way to measure the real input-to-pixel latency.
+pub fn now_us() -> u128 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros()
+}
 
 /// Wayland delivers raw evdev button codes (`BTN_LEFT = 0x110 = 272`,
 /// `BTN_MIDDLE = 274`, `BTN_RIGHT = 273`). Modules compare against 1/2/3, so

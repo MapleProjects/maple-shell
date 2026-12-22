@@ -79,7 +79,7 @@ impl Module for Lock {
         let field_h = 48.0;
         let fx = (w - field_w) / 2.0;
         let fy = h * 0.55;
-        fill_rounded(cr, fx, fy, field_w, field_h, theme.rounding.normal as f64, theme.colors.layer2_base);
+        fill_rounded(cr, fx, fy, field_w, field_h, theme.rounding.normal as f64, theme.surface_for("lock", 2));
         let masked: String = "•".repeat(self.password.chars().count());
         draw_text(
             cr,

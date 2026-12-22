@@ -372,7 +372,10 @@ impl Module for Bar {
             let bg = if self.config.follow_frame_color {
                 theme.colors.by_name(&self.config.frame_color)
             } else {
-                theme.colors.layer0
+                // `layer0` carries the global background transparency; the
+                // per-component override (transparency_global off) has to be
+                // honoured here too, so the bar follows its own slider.
+                theme.surface_for("bar", 0)
             };
             fill_rounded(cr, 0.0, 0.0, w, h, 0.0, bg);
         }

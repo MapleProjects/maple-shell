@@ -754,6 +754,12 @@ impl Settings {
         base.with_alpha(alpha)
     }
 
+    /// Surface colour for the panel itself, following the effective
+    /// transparency of the `settings` component.
+    fn panel_bg(&self, theme: &Theme) -> maple_theme::Rgba {
+        theme.surface_for("settings", 1)
+    }
+
     /// Animated hover amount 0..1 for one control.
     ///
     /// Returns the eased hover value when the control is the one under the
@@ -941,8 +947,7 @@ impl Module for Settings {
         // effective transparency for the `settings` component (global value, or
         // the per-component override when the global switch is off) and applies
         // it to the base colour, exactly like the sidebar does.
-        let effective_t = theme.transparency_for("settings").clamp(0.0, 1.0);
-        let panel_bg = theme.colors.layer1_base.with_alpha(1.0 - effective_t);
+        let panel_bg = self.panel_bg(theme);
 
         // Shadow and border come from the shared helpers in `maple_core::render`
         // so every surface of the shell casts the same shadow and has the same

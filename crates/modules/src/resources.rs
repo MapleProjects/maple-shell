@@ -95,7 +95,7 @@ impl Module for ResourcesPanel {
         // `spec`), so the panel starts a small margin in.
         let px = margin;
         let pw = w - margin * 2.0;
-        fill_rounded(cr, px, margin, pw, h - margin * 2.0, radius, theme.colors.layer1_base);
+        fill_rounded(cr, px, margin, pw, h - margin * 2.0, radius, theme.surface_for("resources", 1));
 
         let mut y = margin + theme.px(14.0);
         let x = px + theme.px(16.0);
