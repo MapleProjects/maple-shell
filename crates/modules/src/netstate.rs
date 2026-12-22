@@ -6,9 +6,15 @@
 //! list stuttered: each hover frame paid for seven forks before painting a
 //! single pixel.
 //!
-//! The state is now read at most once every [`TTL`] and reused for every frame
-//! in between. A change made from the panel (toggling Wi-Fi, connecting to a
-//! network) calls [`invalidate`] so the next frame re-reads immediately.
+//! Everything is read on a worker thread (see [`BgCache`]) so no page can block
+//! the frame. The two halves are cached SEPARATELY, which matters:
+//!
+//! * **Wi-Fi** is fast (~40 ms: three `nmcli` calls). The switch in the panel
+//!   reads this half, so flipping it shows the new state immediately.
+//! * **Bluetooth** is slow: `bluetoothctl --timeout 4 scan on` blocks for four
+//!   seconds by design. When both lived in one snapshot, toggling Wi-Fi waited
+//!   for the Bluetooth scan to finish before the switch could repaint — the
+//!   radio turned on but the switch stayed off for seconds.
 
 use crate::bgcache::BgCache;
 use std::sync::OnceLock;
@@ -17,6 +23,9 @@ use std::time::Duration;
 /// How long a snapshot stays valid. Long enough that a hover animation never
 /// pays for a fork, short enough that a network appearing shows up quickly.
 const TTL: Duration = Duration::from_millis(1500);
+
+/// The Bluetooth scan blocks for this long, so its snapshot lives longer.
+const BT_TTL: Duration = Duration::from_secs(20);
 
 /// One Wi-Fi network as the panel lists it.
 #[derive(Debug, Clone, Default)]
@@ -40,7 +49,27 @@ pub struct BtDevice {
     pub rssi: Option<i32>,
 }
 
+/// The fast half: everything the Wi-Fi page needs.
+#[derive(Debug, Clone, Default)]
+pub struct WifiState {
+    pub wifi_on: bool,
+    pub hotspot_on: bool,
+    pub networks: Vec<WifiNetwork>,
+    /// `tipo · estado · conexión` lines for the active-connections summary.
+    pub active_connections: Vec<String>,
+}
+
+/// The slow half: the Bluetooth radio and the devices a scan found.
+#[derive(Debug, Clone, Default)]
+pub struct BtState {
+    pub bt_on: bool,
+    pub bt_devices: Vec<BtDevice>,
+}
+
 /// Everything the network page needs, read in one go.
+///
+/// Kept as the union of both halves so existing callers keep working; the
+/// panel reads [`wifi`] and [`bt`] separately when it needs to react fast.
 #[derive(Debug, Clone, Default)]
 pub struct NetState {
     pub wifi_on: bool,
@@ -54,14 +83,37 @@ pub struct NetState {
     pub active_connections: Vec<String>,
 }
 
-fn cache() -> &'static BgCache<NetState> {
-    static CACHE: OnceLock<BgCache<NetState>> = OnceLock::new();
-    CACHE.get_or_init(|| BgCache::new(NetState::default()))
+fn wifi_cache() -> &'static BgCache<WifiState> {
+    static CACHE: OnceLock<BgCache<WifiState>> = OnceLock::new();
+    CACHE.get_or_init(|| BgCache::new(WifiState::default()))
 }
 
-/// Drop the snapshot so the next [`state`] call re-reads from the system.
+fn bt_cache() -> &'static BgCache<BtState> {
+    static CACHE: OnceLock<BgCache<BtState>> = OnceLock::new();
+    CACHE.get_or_init(|| BgCache::new(BtState::default()))
+}
+
+/// Drop both snapshots so the next read re-reads from the system.
 pub fn invalidate() {
-    cache().invalidate();
+    wifi_cache().invalidate();
+    bt_cache().invalidate();
+}
+
+/// Drop only the Wi-Fi snapshot. Used by the radio switch: the Bluetooth scan
+/// has nothing to do with it and must not delay the repaint.
+pub fn invalidate_wifi() {
+    wifi_cache().invalidate();
+}
+
+/// The fast half. **Never blocks**: returns the last known value and refreshes
+/// on a worker thread.
+pub fn wifi() -> WifiState {
+    wifi_cache().get(TTL, read_wifi)
+}
+
+/// The slow half (a 4 s Bluetooth scan). **Never blocks**.
+pub fn bt() -> BtState {
+    bt_cache().get(BT_TTL, read_bt)
 }
 
 /// Current network state, **never blocking the caller**.
@@ -71,13 +123,23 @@ pub fn invalidate() {
 /// --timeout 4 scan on` used to run inside `draw()` and froze the whole UI for
 /// 4.1 s on the very frame the Conexiones category opened.
 pub fn state() -> NetState {
-    cache().get(TTL, read_state)
+    let w = wifi();
+    let b = bt();
+    NetState {
+        wifi_on: w.wifi_on,
+        hotspot_on: w.hotspot_on,
+        networks: w.networks,
+        bt_on: b.bt_on,
+        bt_scanning: false,
+        bt_devices: b.bt_devices,
+        active_connections: w.active_connections,
+    }
 }
 
 /// Number of completed background refreshes, so a repainting module can tell
 /// when new data landed (and only repaint then).
 pub fn generation() -> u64 {
-    cache().generation()
+    wifi_cache().generation() + bt_cache().generation()
 }
 
 fn run(cmd: &str, args: &[&str]) -> String {
@@ -88,10 +150,9 @@ fn run(cmd: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn read_state() -> NetState {
-    let mut st = NetState::default();
+fn read_wifi() -> WifiState {
+    let mut st = WifiState::default();
 
-    // --- Wi-Fi ---
     st.wifi_on = run("nmcli", &["radio", "wifi"]).trim() == "enabled";
 
     // Hotspot: read the real state from NetworkManager, not a local guess (an
@@ -127,6 +188,23 @@ fn read_state() -> NetState {
         }
     }
 
+    // --- Active connections summary ---
+    let out = run("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"]);
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        st.active_connections
+            .push(format!("{} · {} · {}", parts[0], parts[1], parts[2]));
+    }
+
+    st
+}
+
+fn read_bt() -> BtState {
+    let mut st = BtState::default();
+
     // --- Bluetooth ---
     //
     // The page used to list only `devices Paired`, which is empty on a machine
@@ -139,7 +217,6 @@ fn read_state() -> NetState {
         // N seconds and prints the devices it saw; the scan is what makes
         // unpaired devices appear at all.
         let scan = run("bluetoothctl", &["--timeout", "4", "scan", "on"]);
-        st.bt_scanning = false;
 
         let connected = run("bluetoothctl", &["devices", "Connected"]);
         let paired = run("bluetoothctl", &["devices", "Paired"]);
@@ -147,7 +224,7 @@ fn read_state() -> NetState {
 
         // Devices seen in the scan, then the paired ones, then the rest.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut push = |line: &str, st: &mut NetState| {
+        let mut push = |line: &str, st: &mut BtState| {
             let mut it = line.splitn(3, ' ');
             let _ = it.next();
             let Some(mac) = it.next() else { return };
@@ -199,17 +276,6 @@ fn read_state() -> NetState {
         });
     }
 
-    // --- Active connections summary ---
-    let out = run("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"]);
-    for line in out.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        st.active_connections
-            .push(format!("{} · {} · {}", parts[0], parts[1], parts[2]));
-    }
-
     st
 }
 
@@ -238,6 +304,27 @@ mod tests {
             "state() must not block the UI thread (took {:?})",
             t0.elapsed()
         );
+    }
+
+    /// The WiFi switch must not wait for the Bluetooth scan.
+    ///
+    /// Both halves used to share one snapshot, and `read_state` ran
+    /// `bluetoothctl --timeout 4 scan on` before returning. Toggling the radio
+    /// therefore took up to four seconds to show up in the switch.
+    #[test]
+    fn wifi_does_not_wait_for_the_bluetooth_scan() {
+        let t0 = std::time::Instant::now();
+        let _ = wifi();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "wifi() must return immediately (took {:?})",
+            t0.elapsed()
+        );
+        // And invalidating the WiFi half must bump the generation so the panel
+        // repaints, without touching the Bluetooth half.
+        let before = generation();
+        invalidate_wifi();
+        assert!(generation() > before, "invalidate_wifi must bump the generation");
     }
 
     #[test]

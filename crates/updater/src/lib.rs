@@ -1,11 +1,23 @@
-//! `maple-updater` — modular updates driven by a GitHub release manifest.
+//! `maple-updater` — updates for maple-shell and for the system.
 //!
-//! Each component (bar, dock, notifications, ...) is published as its own
-//! artifact with a `sha256`. The updater downloads the manifest, compares the
-//! hash of what is installed under `~/.local/lib/maple-shell/components/<name>/`
-//! and only downloads + swaps the components whose hash changed. Swaps are
-//! atomic (write to `.new`, rename over the old file) so a module can be
-//! restarted without touching the rest of the shell.
+//! Two independent things live here:
+//!
+//! * [`git`] — updates for maple-shell itself. The shell is ONE binary built
+//!   from a git checkout, so the updater asks GitHub what changed since the
+//!   installed commit, maps the changed files to workspace crates and rebuilds
+//!   only when something really changed.
+//! * [`system`] — updates for the machine: pacman, AUR and Flatpak, with a
+//!   single entry point and progress reporting.
+//!
+//! The old manifest-based component updater is kept below for the release
+//! artifacts it still knows how to verify, but it is no longer what the panel
+//! uses: it looked for `~/.local/share/maple-shell/components/<name>/<name>`,
+//! which never exists in a git install, so every component read "no instalado".
+
+pub mod git;
+pub mod progress;
+pub mod qtfix;
+pub mod system;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

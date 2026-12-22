@@ -384,6 +384,14 @@ enum Action {
     SliderNotifMaxVisible,
     CycleNotifPosition,
     ToggleUpdates,
+    /// Check GitHub for new commits in the maple-shell checkout.
+    CheckShellUpdates,
+    /// Pull, rebuild and install the shell.
+    ApplyShellUpdates,
+    /// Update pacman + AUR + Flatpak in one go.
+    ApplySystemUpdates,
+    /// Rebuild AUR packages compiled against an older Qt.
+    RepairQtPackages,
     // Hyprland
     ReloadHyprland,
     // Pantalla
@@ -486,6 +494,19 @@ pub struct Settings {
     /// triggers one repaint (the cached pages would otherwise stay blank until
     /// the next pointer move).
     probe_gen: u64,
+    /// Last update-job generation painted, so the progress bar animates while
+    /// a job runs (the job lives on a worker thread and publishes here).
+    job_gen: u64,
+    /// Last sysprobe generation painted (update counts, stale Qt packages).
+    sysprobe_gen: u64,
+    /// True once the shell-updates page has launched its automatic check.
+    shell_checked: bool,
+    /// True once the automatic Qt repair has been launched.
+    qt_repair_started: bool,
+    /// Result of the last "check for shell updates" run.
+    shell_update_status: Option<String>,
+    /// Plan from the last check, so the panel can show what changed.
+    shell_plan: Option<maple_updater::git::GitPlan>,
 }
 
 impl Settings {
@@ -530,6 +551,12 @@ impl Settings {
             outside_since: None,
             last_pointer: (0.0, 0.0),
             probe_gen: 0,
+            job_gen: 0,
+            sysprobe_gen: 0,
+            shell_checked: false,
+            qt_repair_started: false,
+            shell_update_status: None,
+            shell_plan: None,
         }
     }
 
@@ -781,6 +808,136 @@ impl Settings {
         } else {
             0.0
         }
+    }
+
+    /// Ask GitHub what changed since the installed commit.
+    ///
+    /// Runs on a worker thread: `git fetch` is network-bound and the panel
+    /// must never block. The result lands in the shared progress state, which
+    /// the panel polls every frame.
+    fn start_shell_check(&mut self) {
+        let repo = maple_updater::git::repo_dir(self.config.updates.repo_path.as_deref());
+        let Some(repo) = repo else {
+            self.shell_update_status = Some("No se encontró un checkout de git.".into());
+            return;
+        };
+        if !maple_updater::progress::try_start_check(maple_updater::progress::Job::Shell) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("maple-check-updates".into())
+            .spawn(move || match maple_updater::git::plan(&repo) {
+                Ok(plan) => {
+                    let msg = plan.summary();
+                    maple_updater::progress::set_plan(plan);
+                    maple_updater::progress::finish_check(&msg, false);
+                }
+                Err(e) => {
+                    maple_updater::progress::finish_check(
+                        &format!("No se pudo comprobar: {e}"),
+                        true,
+                    );
+                }
+            })
+            .ok();
+    }
+
+    /// Pull, rebuild and install the shell.
+    fn start_shell_update(&mut self) {
+        let repo = maple_updater::git::repo_dir(self.config.updates.repo_path.as_deref());
+        let Some(repo) = repo else { return };
+        if !maple_updater::progress::try_start(maple_updater::progress::Job::Shell) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("maple-update-shell".into())
+            .spawn(move || {
+                let mut progress = |phase: maple_updater::git::Phase, fraction: f32, detail: &str| {
+                    maple_updater::progress::set_stage(
+                        phase.stage(),
+                        phase.label(),
+                        fraction,
+                        detail,
+                    );
+                };
+                match maple_updater::git::apply(&repo, &mut progress) {
+                    Ok(report) => {
+                        let msg = if !report.pulled {
+                            "Ya estaba al día".to_string()
+                        } else if report.crates.is_empty() {
+                            "Actualizado".to_string()
+                        } else {
+                            format!("Actualizado: {}", report.crates.join(", "))
+                        };
+                        maple_updater::progress::finish(&msg, false);
+                    }
+                    Err(e) => {
+                        maple_updater::progress::finish(
+                            &format!("Falló la actualización: {e}"),
+                            true,
+                        );
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Update pacman + AUR + Flatpak in one go, sequentially.
+    fn start_system_update(&mut self) {
+        if !maple_updater::progress::try_start(maple_updater::progress::Job::System) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("maple-update-system".into())
+            .spawn(move || {
+                let mut progress =
+                    |stage: maple_updater::progress::Stage, label: &str, fraction: f32, detail: &str| {
+                        maple_updater::progress::set_stage(stage, label, fraction, detail);
+                    };
+                let report = maple_updater::system::apply(&mut progress);
+                match report.error {
+                    None => maple_updater::progress::finish("Sistema actualizado", false),
+                    Some(e) => {
+                        maple_updater::progress::finish(&format!("Terminó con errores: {e}"), true)
+                    }
+                }
+                // The pending counts are stale now.
+                super::sysprobe::invalidate();
+            })
+            .ok();
+    }
+
+    /// Rebuild AUR packages compiled against an older Qt.
+    ///
+    /// Automatic: the panel calls this on its own when the detection finds
+    /// something. There is no button for it, because it is not a choice the
+    /// user should have to make — a package linked against a Qt that is no
+    /// longer installed is simply broken.
+    fn start_qt_repair(&mut self) {
+        if !maple_updater::progress::try_start(maple_updater::progress::Job::QtRepair) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("maple-repair-qt".into())
+            .spawn(move || {
+                let mut progress = |stage: maple_updater::progress::Stage,
+                                    label: &str,
+                                    fraction: f32,
+                                    detail: &str| {
+                    maple_updater::progress::set_stage(stage, label, fraction, detail);
+                };
+                let rebuilt = maple_updater::qtfix::repair_with_stage(&mut progress);
+                if rebuilt.is_empty() {
+                    maple_updater::progress::finish("No había nada que reparar", false);
+                } else {
+                    maple_updater::progress::finish(
+                        &format!("Recompilados: {}", rebuilt.join(", ")),
+                        false,
+                    );
+                }
+                super::sysprobe::invalidate();
+            })
+            .ok();
     }
 
     /// Start the page transition: the new content slides in from the right.
@@ -1512,6 +1669,31 @@ impl Module for Settings {
                     self.probe_gen = gen;
                     dirty = true;
                 }
+                // Same for the system probes (update counts, stale Qt
+                // packages): they land from a worker thread, so without this
+                // the page kept showing the empty default until the pointer
+                // moved.
+                let probes = super::sysprobe::generation();
+                if probes != self.sysprobe_gen {
+                    self.sysprobe_gen = probes;
+                    dirty = true;
+                }
+                // Same for the update job: the worker publishes progress here,
+                // so the bar advances without the user moving the pointer.
+                let job = maple_updater::progress::generation();
+                if job != self.job_gen {
+                    self.job_gen = job;
+                    dirty = true;
+                    // A finished "check" leaves its plan in the shared state;
+                    // keep it so the page can show what changed.
+                    let snap = maple_updater::progress::snapshot();
+                    if !snap.running {
+                        if let Some(result) = snap.result {
+                            self.shell_update_status = Some(result);
+                        }
+                        self.shell_plan = maple_updater::progress::plan();
+                    }
+                }
                 if dirty {
                     Flow::Redraw
                 } else {
@@ -1757,17 +1939,25 @@ impl Module for Settings {
                             self.apply_live();
                         }
                         Action::ToggleWifi => {
-                            let on = std::process::Command::new("nmcli")
-                                .args(["radio", "wifi"])
-                                .output()
-                                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
-                                .unwrap_or(false);
-                            let _ = std::process::Command::new("nmcli")
-                                .args(["radio", "wifi", if on { "off" } else { "on" }])
-                                .output();
-                            // The cached snapshot is now stale: re-read on the
-                            // next frame so the toggle reflects the new state.
-                            super::netstate::invalidate();
+                            // The radio toggle forks `nmcli` twice (~40 ms). It
+                            // runs on a worker so the click is instant, and the
+                            // cache is invalidated AFTER the command finished:
+                            // invalidating before it let a refresh that was
+                            // already in flight store the old state and the
+                            // switch stayed off.
+                            let on = super::netstate::wifi().wifi_on;
+                            std::thread::Builder::new()
+                                .name("maple-wifi-toggle".into())
+                                .spawn(move || {
+                                    let _ = std::process::Command::new("nmcli")
+                                        .args(["radio", "wifi", if on { "off" } else { "on" }])
+                                        .output();
+                                    // Only the fast half: the Bluetooth scan
+                                    // has nothing to do with the radio and
+                                    // must not delay the switch repainting.
+                                    super::netstate::invalidate_wifi();
+                                })
+                                .ok();
                         }
                         Action::ToggleHotspot => {
                             // Intentionally NOT implemented: creating an AP
@@ -1807,15 +1997,18 @@ impl Module for Settings {
                             super::netstate::invalidate();
                         }
                         Action::ToggleBluetooth => {
-                            let on = std::process::Command::new("bluetoothctl")
-                                .arg("show")
-                                .output()
-                                .map(|o| String::from_utf8_lossy(&o.stdout).contains("Powered: yes"))
-                                .unwrap_or(false);
-                            let _ = std::process::Command::new("bluetoothctl")
-                                .args(["power", if on { "off" } else { "on" }])
-                                .output();
-                            super::netstate::invalidate();
+                            // Same as the WiFi switch: off the UI thread, and
+                            // invalidate only after the command finished.
+                            let on = super::netstate::bt().bt_on;
+                            std::thread::Builder::new()
+                                .name("maple-bt-toggle".into())
+                                .spawn(move || {
+                                    let _ = std::process::Command::new("bluetoothctl")
+                                        .args(["power", if on { "off" } else { "on" }])
+                                        .output();
+                                    super::netstate::invalidate();
+                                })
+                                .ok();
                         }
                         Action::ToggleNotifications => {
                             self.config.modules.notifications.enabled =
@@ -1913,6 +2106,10 @@ impl Module for Settings {
                             self.config.updates.enabled = !self.config.updates.enabled;
                             self.apply_live();
                         }
+                        Action::CheckShellUpdates => self.start_shell_check(),
+                        Action::ApplyShellUpdates => self.start_shell_update(),
+                        Action::ApplySystemUpdates => self.start_system_update(),
+                        Action::RepairQtPackages => self.start_qt_repair(),
                         Action::ReloadHyprland => {
                             let _ = std::process::Command::new("hyprctl").arg("reload").output();
                             self.status = "Hyprland recargado".into();
@@ -2908,11 +3105,10 @@ impl Settings {
     /// WiFi: the radio, the hotspot and the available networks.
     fn draw_wifi(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        // One cached snapshot for the whole page. This used to fork `nmcli`
-        // four times and `bluetoothctl` three times ON EVERY FRAME; `netstate`
-        // re-reads at most every 1.5 s and is invalidated when the user changes
-        // something from here.
-        let net = super::netstate::state();
+        // Only the fast half: the Bluetooth scan blocks for 4 s and has
+        // nothing to do with this page. Reading the combined snapshot here is
+        // what made the WiFi switch take seconds to reflect the new state.
+        let net = super::netstate::wifi();
 
         cy = self.draw_toggle(cr, theme, x, cy, w, "WiFi", net.wifi_on, Action::ToggleWifi);
 
@@ -2948,7 +3144,7 @@ impl Settings {
     /// WiFi, which lists every network it can see.
     fn draw_bluetooth(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        let net = super::netstate::state();
+        let net = super::netstate::bt();
 
         cy = self.draw_toggle(cr, theme, x, cy, w, "Bluetooth", net.bt_on, Action::ToggleBluetooth);
 
@@ -2979,7 +3175,7 @@ impl Settings {
     /// Red: the active connections summary.
     fn draw_network(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        let net = super::netstate::state();
+        let net = super::netstate::wifi();
 
         cy = self.section_label(cr, theme, x, cy, w, "Conexiones activas");
         if net.active_connections.is_empty() {
@@ -3768,76 +3964,330 @@ impl Settings {
         cy
     }
 
-    /// Actualizaciones de la shell: componentes de maple-shell por hash.
+    /// Actualizaciones de la shell: git + compilación incremental.
+    ///
+    /// Antes esta página listaba "componentes" con `installed_version`, que
+    /// buscaba `~/.local/share/maple-shell/components/<name>/<name>`. Ese
+    /// directorio no existe en una instalación desde git (maple-shell es UN
+    /// binario con todos los módulos dentro), así que todo salía "no
+    /// instalado" para siempre. Ahora se compara el commit instalado con el de
+    /// GitHub y se compila solo lo que cambió.
+    ///
+    /// La consulta arranca sola al abrir la página: mientras busca se ve un
+    /// indicador de espera y NO hay botón, porque todavía no se sabe si hay
+    /// algo que actualizar. El botón aparece solo si hay cambios.
     fn draw_shell_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-        cy = self.draw_toggle(
-            cr, theme, x, cy, w,
-            "Comprobar actualizaciones de la shell",
-            self.config.updates.enabled,
-            Action::ToggleUpdates,
-        );
-        let info = format!(
-            "repositorio: {}  ·  canal: {}",
-            self.config.updates.repository, self.config.updates.channel
-        );
-        cy = self.draw_info(cr, theme, x, cy, w, &info);
-        cy = self.draw_info(
-            cr,
-            theme,
-            x,
-            cy,
-            w,
-            "Cada componente se valida por sha256; solo se descarga lo que cambió.",
-        );
-        cy += self.s(8.0);
-        cy = self.section_label(cr, theme, x, cy, w, "Componentes instalados");
-        let dir = maple_updater::default_components_dir();
-        let mut shown = 0;
-        for name in maple_theme::COMPONENTS {
-            let version = maple_updater::installed_version(&dir, name);
-            let label = match version {
-                Some(v) => format!("{name}  ·  v{v}"),
-                None => format!("{name}  ·  no instalado"),
-            };
-            cy = self.draw_info(cr, theme, x, cy, w, &label);
-            shown += 1;
-            if shown >= 8 {
-                break;
+        let progress = maple_updater::progress::snapshot();
+        let repo = maple_updater::git::repo_dir(self.config.updates.repo_path.as_deref());
+
+        // La consulta se lanza sola la primera vez que se abre la página.
+        if !self.shell_checked && !progress.busy() && repo.is_some() {
+            self.shell_checked = true;
+            self.start_shell_check();
+        }
+
+        let checking = progress.checking
+            && progress.job == Some(maple_updater::progress::Job::Shell);
+        let running = progress.running
+            && progress.job == Some(maple_updater::progress::Job::Shell);
+
+        // --- Estado ---
+        cy = self.section_label(cr, theme, x, cy, w, "Estado");
+        if checking {
+            cy = self.draw_spinner(cr, theme, x, cy, w, "Buscando actualizaciones…");
+        } else if running {
+            cy = self.draw_progress(cr, theme, x, cy, w, &progress);
+        } else {
+            let status = self.shell_update_status.clone();
+            match status {
+                Some(text) => cy = self.draw_info(cr, theme, x, cy, w, &text),
+                None => {
+                    cy = self.draw_info(
+                        cr,
+                        theme,
+                        x,
+                        cy,
+                        w,
+                        "Sin comprobar todavía.",
+                    );
+                }
             }
+            let plan = self.shell_plan.clone();
+            if let Some(plan) = plan {
+                if !plan.changed_crates.is_empty() {
+                    cy = self.draw_info(
+                        cr,
+                        theme,
+                        x,
+                        cy,
+                        w,
+                        &format!("crates afectados: {}", plan.changed_crates.join(", ")),
+                    );
+                }
+            }
+        }
+
+        // --- Botón: solo si hay cambios de verdad ---
+        let has_updates = self
+            .shell_plan
+            .as_ref()
+            .map(|p| !p.up_to_date())
+            .unwrap_or(false);
+        if has_updates && !progress.busy() {
+            cy += self.s(10.0);
+            cy = self.draw_button(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Actualizar la shell",
+                "system_update",
+                true,
+                Action::ApplyShellUpdates,
+            );
         }
         cy
     }
 
-    /// Actualizaciones del sistema: paquetes de pacman y AUR.
+    /// Actualizaciones del sistema: pacman, AUR y Flatpak con un solo botón.
+    ///
+    /// Igual que la página de la shell: la consulta arranca sola, mientras
+    /// busca se ve el indicador de espera y el botón no existe todavía. Solo
+    /// aparece cuando hay paquetes pendientes.
     fn draw_system_updates(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
+        let progress = maple_updater::progress::snapshot();
+        let counts = super::sysprobe::system_counts();
+        let ready = super::sysprobe::counts_ready();
+
+        let checking = progress.checking
+            && progress.job == Some(maple_updater::progress::Job::System);
+        let running = progress.running
+            && progress.job == Some(maple_updater::progress::Job::System);
+
+        // --- Resumen de paquetes pendientes ---
         cy = self.section_label(cr, theme, x, cy, w, "Paquetes pendientes");
+        if !ready || checking {
+            cy = self.draw_spinner(cr, theme, x, cy, w, "Buscando actualizaciones…");
+        } else {
+            cy = self.draw_info(cr, theme, x, cy, w, &format!("pacman: {}", counts.pacman));
+            cy = self.draw_info(cr, theme, x, cy, w, &format!("AUR: {}", counts.aur));
+            cy = self.draw_info(cr, theme, x, cy, w, &format!("Flatpak: {}", counts.flatpak));
+            cy = self.draw_info(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                &format!("Total: {} paquetes pendientes", counts.total()),
+            );
+        }
 
-        // Cached: `checkupdates` takes 0.5-1.9 s and used to run on every
-        // frame of this page.
-        let (pacman, aur) = super::sysprobe::pending_updates();
+        // --- Progreso del trabajo en curso ---
+        if running {
+            cy += self.s(6.0);
+            cy = self.draw_progress(cr, theme, x, cy, w, &progress);
+        }
 
-        cy = self.draw_info(cr, theme, x, cy, w, &format!("pacman: {pacman} actualizaciones"));
-        cy = self.draw_info(cr, theme, x, cy, w, &format!("AUR: {aur} actualizaciones"));
-        cy = self.draw_info(
-            cr,
-            theme,
-            x,
-            cy,
-            w,
-            &format!("Total: {} paquetes", pacman + aur),
-        );
-        cy += self.s(10.0);
-        cy = self.draw_info(
-            cr,
-            theme,
-            x,
-            cy,
-            w,
-            "Actualiza con: sudo pacman -Syu  ·  yay -Sua",
-        );
+        // --- Un solo botón, y solo si hay algo que actualizar ---
+        //
+        // `busy()` is process-wide and a Qt repair holds the slot too, so the
+        // button is gated on a SYSTEM job specifically: a repair running in
+        // the background must not hide the update button.
+        let system_busy = progress.busy()
+            && progress.job == Some(maple_updater::progress::Job::System);
+        if ready && !counts.is_empty() && !system_busy {
+            cy += self.s(10.0);
+            cy = self.draw_button(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Actualizar el sistema",
+                "system_update",
+                true,
+                Action::ApplySystemUpdates,
+            );
+        }
+
+        // --- Reparación de Qt: automática, sin botón ---
+        //
+        // No es una opción para el usuario: si se detectan paquetes de AUR
+        // compilados contra un Qt anterior, se recompilan solos. La UI solo
+        // avisa de que está trabajando y de que no hay que reiniciar.
+        let stale = super::sysprobe::stale_qt_packages();
+        let qt_ready = super::sysprobe::qt_ready();
+        if qt_ready && !stale.is_empty() && !progress.busy() && !self.qt_repair_started {
+            self.qt_repair_started = true;
+            self.start_qt_repair();
+        }
+        let qt_running = progress.running
+            && progress.job == Some(maple_updater::progress::Job::QtRepair);
+        if qt_running {
+            cy += self.s(10.0);
+            cy = self.draw_progress(cr, theme, x, cy, w, &progress);
+            cy = self.draw_info(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                "Reparando paquetes de Qt. No reinicies el equipo hasta que termine.",
+            );
+        }
         cy
+    }
+
+    /// Animated waiting indicator: a small rotating arc plus a label.
+    ///
+    /// Used while a check is in flight, when there is nothing to offer yet.
+    fn draw_spinner(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        label: &str,
+    ) -> f64 {
+        let r = self.s(8.0);
+        let cx = x + r;
+        let cy_center = y + self.s(10.0);
+        // The angle comes from the wall clock, so the arc turns without the
+        // panel having to keep its own animation state.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64 / 1000.0)
+            .unwrap_or(0.0);
+        let start = (t * 4.0) % std::f64::consts::TAU;
+        cr.new_sub_path();
+        cr.arc(cx, cy_center, r, start, start + 1.6);
+        cr.set_source_rgba(
+            theme.colors.primary.r as f64,
+            theme.colors.primary.g as f64,
+            theme.colors.primary.b as f64,
+            1.0,
+        );
+        cr.set_line_width(self.s(2.0));
+        cr.stroke().ok();
+        draw_text(
+            cr,
+            label,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer1,
+            0.85,
+            x + r * 2.0 + self.s(10.0),
+            y,
+            Some(w - r * 2.0 - self.s(10.0)),
+            true,
+        );
+        y + self.s(28.0)
+    }
+
+    /// Progress bar + phase label for a running (or finished) update job.
+    fn draw_progress(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        progress: &maple_updater::progress::Progress,
+    ) -> f64 {
+        let mut cy = y;
+        let label = if progress.running {
+            format!("{} · {:.0}%", progress.phase, progress.fraction * 100.0)
+        } else {
+            progress.phase.clone()
+        };
+        let color = if progress.failed {
+            theme.colors.error
+        } else {
+            theme.colors.primary
+        };
+        draw_text(
+            cr,
+            &label,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            color,
+            1.0,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(22.0);
+        let bar_h = self.s(8.0);
+        fill_rounded(cr, x, cy, w, bar_h, bar_h / 2.0, self.card_bg(theme, 2));
+        let frac = progress.fraction.clamp(0.0, 1.0) as f64;
+        if frac > 0.0 {
+            fill_rounded(cr, x, cy, w * frac, bar_h, bar_h / 2.0, color);
+        }
+        cy += bar_h + self.s(8.0);
+        if !progress.detail.is_empty() {
+            cy = self.draw_info(cr, theme, x, cy, w, &progress.detail);
+        }
+        if let Some(result) = &progress.result {
+            cy = self.draw_info(cr, theme, x, cy, w, result);
+        }
+        cy
+    }
+
+    /// A full-width action button. Disabled buttons are painted muted and do
+    /// not register a hit, so a click on them does nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        label: &str,
+        icon: &str,
+        enabled: bool,
+        action: Action,
+    ) -> f64 {
+        let h = self.s(44.0);
+        let hover = if enabled { self.hover_for(&action) } else { 0.0 };
+        let bg = if !enabled {
+            theme.colors.layer2_disabled
+        } else if hover > 0.002 {
+            theme.colors.primary_hover
+        } else {
+            theme.colors.primary
+        };
+        fill_rounded(cr, x, y, w, h, theme.rounding.small as f64, bg);
+        let fg = if enabled {
+            theme.colors.on_primary
+        } else {
+            theme.colors.on_layer2_disabled
+        };
+        draw_icon(cr, theme, icon, self.s(18.0), fg, 1.0, x + self.s(24.0), y + h / 2.0);
+        draw_text(
+            cr,
+            label,
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.normal),
+            pango::Weight::Medium,
+            fg,
+            1.0,
+            x + self.s(44.0),
+            y + self.s(11.0),
+            Some(w - self.s(60.0)),
+            true,
+        );
+        if enabled {
+            self.hits.push(Hit { x, y, w, h, action });
+        }
+        y + h + self.s(8.0)
     }
 
     fn draw_about(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {

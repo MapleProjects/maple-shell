@@ -32,6 +32,27 @@ impl Message {
         s.push('\n');
         s
     }
+
+    /// True when this topic carries STATE that a late subscriber needs.
+    ///
+    /// The bus retains the last message of every topic and replays it to a
+    /// client that subscribes later, which is what lets a module that starts
+    /// after the providers still know the current workspaces, volume, etc.
+    ///
+    /// Commands must NOT be retained: replaying a `settings.toggle` from ten
+    /// minutes ago closed the settings panel the instant it opened, because
+    /// the panel subscribes to `settings.` and the stale toggle arrived as its
+    /// first event. Anything that asks for an ACTION is therefore excluded.
+    pub fn is_retainable(&self) -> bool {
+        const COMMAND_SUFFIXES: [&str; 4] = [".toggle", ".open", ".close", ".reload"];
+        if COMMAND_SUFFIXES.iter().any(|s| self.topic.ends_with(s)) {
+            return false;
+        }
+        // `*.event` / `*_event` topics are one-shot notifications (a window
+        // opened, a workspace was created): replaying them would re-trigger
+        // side effects.
+        !(self.topic.ends_with(".event") || self.topic.ends_with("_event"))
+    }
 }
 
 /// Default bus socket path: `$XDG_RUNTIME_DIR/maple-shell/bus.sock`.
@@ -147,10 +168,12 @@ impl BusServer {
                                     }
                                     continue;
                                 }
-                                retained
-                                    .lock()
-                                    .unwrap()
-                                    .insert(msg.topic.clone(), msg.clone());
+                                if msg.is_retainable() {
+                                    retained
+                                        .lock()
+                                        .unwrap()
+                                        .insert(msg.topic.clone(), msg.clone());
+                                }
                                 broadcast(&clients, &msg);
                             }
                             clients.lock().unwrap().remove(&id);
@@ -260,6 +283,17 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_not_retained() {
+        // A stale `settings.toggle` replayed to a freshly opened panel closed
+        // it immediately. State topics are still retained.
+        assert!(!Message::new("settings.toggle", serde_json::json!({})).is_retainable());
+        assert!(!Message::new("sidebar.open", serde_json::json!({})).is_retainable());
+        assert!(!Message::new("hyprland.window_event", serde_json::json!({})).is_retainable());
+        assert!(Message::new("hyprland.workspaces", serde_json::json!([])).is_retainable());
+        assert!(Message::new("audio.state", serde_json::json!({})).is_retainable());
+    }
 
     #[test]
     fn publish_and_receive() {

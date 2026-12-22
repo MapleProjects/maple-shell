@@ -32,6 +32,17 @@ struct Inner<T> {
     value: T,
     at: Option<Instant>,
     running: bool,
+    /// Bumped by `invalidate()`. A worker captures it when it starts and
+    /// discards its result if it changed while the worker was running.
+    ///
+    /// Without this, invalidating while a refresh was in flight lost the
+    /// invalidation: the next `get()` saw `running == true` and did not start
+    /// another worker, and the in-flight one then stored the value it had read
+    /// BEFORE the change, with a fresh timestamp. That is exactly why the WiFi
+    /// switch in the panel stayed off after turning the radio on: the toggle
+    /// invalidated the cache, a stale `nmcli radio wifi` result landed on top
+    /// of it, and the panel kept painting "off" for the next 1.5 s.
+    epoch: u64,
 }
 
 impl<T: Clone + Send + 'static> BgCache<T> {
@@ -41,6 +52,7 @@ impl<T: Clone + Send + 'static> BgCache<T> {
                 value: init,
                 at: None,
                 running: false,
+                epoch: 0,
             }),
             generation: AtomicU64::new(0),
         }
@@ -64,14 +76,23 @@ impl<T: Clone + Send + 'static> BgCache<T> {
             }
         };
         if start {
+            let epoch = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.epoch
+            };
             let spawned = std::thread::Builder::new()
                 .name("maple-probe".into())
                 .spawn(move || {
                     let fresh = refresh();
                     {
                         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        g.value = fresh;
-                        g.at = Some(Instant::now());
+                        // The value was read before an `invalidate()`: it is
+                        // already known to be wrong, so drop it and leave the
+                        // cache stale for the next `get()` to retry.
+                        if g.epoch == epoch {
+                            g.value = fresh;
+                            g.at = Some(Instant::now());
+                        }
                         g.running = false;
                     }
                     self.generation.fetch_add(1, Ordering::Relaxed);
@@ -93,11 +114,31 @@ impl<T: Clone + Send + 'static> BgCache<T> {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// True once at least one refresh has completed, i.e. the value returned
+    /// by `get` is real data and not the initial default. Lets a page say
+    /// "comprobando…" instead of showing a misleading zero.
+    pub fn is_ready(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.at.is_some())
+            .unwrap_or(false)
+    }
+
     /// Mark the snapshot stale so the next `get()` refreshes it in the
     /// background. The current value is kept, so the page does not blank.
+    ///
+    /// Also bumps the epoch: a refresh already in flight was reading the state
+    /// from BEFORE this call, so its result must be discarded when it lands.
+    ///
+    /// And bumps the generation, because the panel only repaints when it moves:
+    /// without it nothing called `get()` again, so no refresh ever started and
+    /// the switch stayed on the old value forever.
     pub fn invalidate(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.at = None;
+        g.epoch = g.epoch.wrapping_add(1);
+        drop(g);
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -150,5 +191,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(cache.generation() > before, "invalidate must trigger a refresh");
+    }
+
+    /// The WiFi switch bug: invalidating while a refresh is in flight must not
+    /// let the in-flight (pre-change) value win.
+    ///
+    /// Sequence that broke the panel: the page reads the cache (a refresh
+    /// starts and reads "off"), the user clicks the switch (radio turns on,
+    /// `invalidate()`), and the in-flight worker then stores "off" with a fresh
+    /// timestamp. The panel painted "off" for the whole TTL.
+    #[test]
+    fn invalidate_during_an_inflight_refresh_discards_the_stale_result() {
+        static CACHE: OnceLock<BgCache<u32>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| BgCache::new(0));
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+        // First get starts a slow refresh that will read the OLD value (1).
+        let _ = cache.get(Duration::from_secs(60), || {
+            STARTED.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(300));
+            1
+        });
+        // Wait until the worker is really running.
+        for _ in 0..50 {
+            if STARTED.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The user flips the switch: invalidate while the worker is in flight.
+        cache.invalidate();
+
+        // Let the stale worker finish. Its value must NOT be stored.
+        std::thread::sleep(Duration::from_millis(400));
+        let after_stale = cache.get(Duration::from_secs(60), || 2);
+        assert_ne!(
+            after_stale, 1,
+            "the pre-invalidate value must be discarded, not served as fresh"
+        );
+
+        // And the next refresh must deliver the new value.
+        for _ in 0..100 {
+            let v = cache.get(Duration::from_secs(60), || 2);
+            if v == 2 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the cache never picked up the post-invalidate value");
     }
 }

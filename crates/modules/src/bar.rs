@@ -242,6 +242,39 @@ impl Bar {
         self.state.fullscreen_monitors.iter().any(|m| m == output)
     }
 
+    /// Set the active workspace and move the indicator to its slot.
+    ///
+    /// Both `hyprland.activeworkspace` and `hyprland.activewindow` carry the
+    /// active workspace, and they arrive in either order. Only the first one
+    /// used to animate the indicator, so when `activewindow` came first it set
+    /// `active_workspace` and the later `activeworkspace` saw the id already
+    /// applied and skipped the animation: the pill stayed on the previous
+    /// (empty) workspace while the occupied one was never highlighted.
+    ///
+    /// The animation is therefore driven by the SLOT, not by the id: if the
+    /// slot the indicator should be on differs from where it is heading, it
+    /// moves, no matter which event reported it.
+    fn set_active_workspace(&mut self, ws: i64) {
+        if ws <= 0 {
+            return;
+        }
+        self.state.active_workspace = ws;
+        for w in self.state.workspaces.iter_mut() {
+            w.active = w.id == ws;
+        }
+        let shown = self.config.workspaces.shown.max(1) as i64;
+        let group = (ws - 1) / shown;
+        let first = group * shown + 1;
+        let slot = (ws - first).max(0) as f32;
+        if (self.indicator_target - slot as f64).abs() > 0.001 {
+            self.indicator_target = slot as f64;
+            // Leading edge 100 ms, trailing edge 300 ms: the pill stretches
+            // while it travels.
+            self.ind_lead.to(slot, 100);
+            self.ind_trail.to(slot, 300);
+        }
+    }
+
     /// Advance every animation by `dt` seconds. Returns true when something
     /// moved, so the caller knows it must repaint.
     ///
@@ -1038,29 +1071,14 @@ impl Module for Bar {
                     // Authoritative active workspace: works even when the
                     // workspace has no windows (activewindow reports 0 then).
                     if let Some(ws) = msg.payload["id"].as_i64() {
-                        if ws != self.state.active_workspace {
-                            self.state.active_workspace = ws;
-                            for w in self.state.workspaces.iter_mut() {
-                                w.active = w.id == ws;
-                            }
-                            // Animate the indicator towards the new slot:
-                            // leading edge 100 ms, trailing edge 300 ms, so the
-                            // pill stretches while it travels.
-                            let shown = self.config.workspaces.shown.max(1) as i64;
-                            let group = ((ws.max(1) - 1) / shown) as i64;
-                            let first = group * shown + 1;
-                            let slot = (ws - first).max(0) as f32;
-                            self.indicator_target = slot as f64;
-                            self.ind_lead.to(slot, 100);
-                            self.ind_trail.to(slot, 300);
-                        }
+                        self.set_active_workspace(ws);
                     }
                     Flow::Redraw
                 }
                 "hyprland.activewindow" => {
                     if let Some(ws) = msg.payload["workspace"]["id"].as_i64() {
                         if ws > 0 {
-                            self.state.active_workspace = ws;
+                            self.set_active_workspace(ws);
                         }
                     }
                     Flow::Redraw
@@ -1453,6 +1471,50 @@ fn current_date() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The indicator must follow the active workspace no matter which event
+    /// reports it. `activewindow` used to set `active_workspace` without
+    /// moving the pill, so when it arrived before `activeworkspace` the later
+    /// event saw the id already applied and skipped the animation: the circle
+    /// stayed on the previous (empty) workspace and the occupied one was never
+    /// highlighted.
+    #[test]
+    fn indicator_follows_the_active_workspace_from_either_event() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.active_workspace = 1;
+        bar.ind_lead.snap(0.0);
+        bar.ind_trail.snap(0.0);
+        bar.indicator_target = 0.0;
+
+        // `activewindow` arrives first and reports workspace 3.
+        bar.set_active_workspace(3);
+        assert_eq!(bar.state.active_workspace, 3);
+        assert!(
+            (bar.indicator_target - 2.0).abs() < 0.001,
+            "the indicator must head for slot 2, got {}",
+            bar.indicator_target
+        );
+
+        // The later `activeworkspace` for the same id must not undo it.
+        bar.set_active_workspace(3);
+        assert!((bar.indicator_target - 2.0).abs() < 0.001);
+
+        // And it must actually settle there.
+        for _ in 0..400 {
+            bar.animate(0.016);
+        }
+        assert!(
+            (bar.ind_lead.value() - 2.0).abs() < 0.01,
+            "lead did not settle on the new slot: {}",
+            bar.ind_lead.value()
+        );
+        assert!(
+            (bar.ind_trail.value() - 2.0).abs() < 0.01,
+            "trail did not settle on the new slot: {}",
+            bar.ind_trail.value()
+        );
+    }
 
     /// The trailing indicator must STRETCH while it travels: the leading edge
     /// moves faster than the trailing one, so the pill is longer mid-flight

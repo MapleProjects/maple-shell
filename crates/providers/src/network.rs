@@ -111,10 +111,29 @@ pub fn disconnect(ssid: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Turn the Wi-Fi radio on or off.
+///
+/// Publishes the new state immediately instead of waiting for the next poll:
+/// the sidebar paints the switch optimistically, and a poll that had already
+/// read the OLD state would arrive right after and flip it back for up to
+/// 1.5 s, which read as "the switch does not work".
 pub fn set_wifi_enabled(enabled: bool) {
     let _ = Command::new("nmcli")
         .args(["radio", "wifi", if enabled { "on" } else { "off" }])
         .output();
+    if let Ok(client) = Client::connect_default() {
+        publish(
+            &mut Some(client),
+            "network.state",
+            serde_json::json!({
+                "wifi_enabled": enabled,
+                "ethernet": ethernet_connected(),
+                "ssid": active_ssid(),
+                "strength": 0,
+                "icon": if enabled { "wifi_find" } else { "signal_wifi_off" },
+            }),
+        );
+    }
 }
 
 pub fn rescan() {

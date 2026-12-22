@@ -412,6 +412,9 @@ pub struct UpdatesConfig {
     pub channel: String,
     pub check_interval_hours: u32,
     pub manifest_url: Option<String>,
+    /// Path to the maple-shell git checkout used for self-updates. `None`
+    /// probes the usual locations (see `maple_updater::git::repo_dir`).
+    pub repo_path: Option<String>,
 }
 
 impl Default for UpdatesConfig {
@@ -422,6 +425,7 @@ impl Default for UpdatesConfig {
             channel: "stable".into(),
             check_interval_hours: 24,
             manifest_url: None,
+            repo_path: None,
         }
     }
 }
