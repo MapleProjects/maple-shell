@@ -508,6 +508,105 @@ pub fn draw_app_icon(
     true
 }
 
+/// Paint a themed icon by its icon-theme name (a StatusNotifierItem's
+/// `IconName`), centred at `(cx, cy)`.
+///
+/// Unlike [`draw_app_icon`], which resolves a window class to a .desktop
+/// entry, this takes the icon name verbatim: tray items already publish the
+/// exact name they want drawn.
+///
+/// Symbolic icons (`*-symbolic`) are monochrome by design: their SVG is white
+/// on transparent, so painting them as-is shows a white blob on the dark bar
+/// (Telegram's attention icon looked like a generic white bell). They are
+/// recoloured to `tint` so they read as the app's icon in the theme colour.
+pub fn draw_icon_name(
+    cr: &cairo::Context,
+    name: &str,
+    size: f64,
+    cx: f64,
+    cy: f64,
+    tint: maple_theme::Rgba,
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let Some(path) = find_icon_file(name) else { return false };
+    let symbolic = name.ends_with("-symbolic");
+    let key = format!(
+        "{}@{}@{}",
+        path.to_string_lossy(),
+        size.round() as u32,
+        if symbolic { "s" } else { "c" }
+    );
+    let mut guard = match cache().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let entry = guard.entry(key).or_insert_with(|| {
+        let bytes = std::fs::read(&path).ok()?;
+        let bytes = if path.extension().and_then(|e| e.to_str()) == Some("svg") {
+            rasterize_svg(&bytes, (size * 4.0).max(64.0))?
+        } else {
+            bytes
+        };
+        Some(Cached { bytes })
+    });
+    let Some(cached) = entry.as_ref() else { return false };
+
+    let mut cursor = std::io::Cursor::new(cached.bytes.as_slice());
+    let Ok(surface) = cairo::ImageSurface::create_from_png(&mut cursor) else {
+        return false;
+    };
+    let (iw, ih) = (surface.width() as f64, surface.height() as f64);
+    if iw <= 0.0 || ih <= 0.0 {
+        return false;
+    }
+    let scale = (size / iw).min(size / ih);
+    let dw = iw * scale;
+    let dh = ih * scale;
+    cr.save().ok();
+    cr.translate(cx - dw / 2.0, cy - dh / 2.0);
+    cr.scale(scale, scale);
+    if symbolic {
+        // Recolour in a temporary surface. Cairo's `Operator::In` applies to
+        // the WHOLE destination, not just the rectangle being filled: using it
+        // on the bar context erased the workspace pills, resources and clock
+        // outside the tray icon. Masking here keeps that operator off the
+        // caller's context and leaves every neighbouring pixel untouched.
+        let Ok(tinted) = cairo::ImageSurface::create(
+            cairo::Format::ARgb32,
+            surface.width(),
+            surface.height(),
+        ) else {
+            cr.restore().ok();
+            return false;
+        };
+        let Ok(tint_cr) = cairo::Context::new(&tinted) else {
+            cr.restore().ok();
+            return false;
+        };
+        tint_cr.set_source_surface(&surface, 0.0, 0.0).ok();
+        let _ = tint_cr.paint();
+        tint_cr.set_operator(cairo::Operator::In);
+        tint_cr.set_source_rgba(
+            tint.r as f64,
+            tint.g as f64,
+            tint.b as f64,
+            tint.a as f64,
+        );
+        tint_cr.rectangle(0.0, 0.0, iw, ih);
+        let _ = tint_cr.fill();
+        drop(tint_cr);
+        cr.set_source_surface(&tinted, 0.0, 0.0).ok();
+        let _ = cr.paint();
+    } else {
+        cr.set_source_surface(&surface, 0.0, 0.0).ok();
+        let _ = cr.paint();
+    }
+    cr.restore().ok();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +667,58 @@ mod tests {
         std::fs::write(&png, bytes).unwrap();
         let found = find_icon_file(&png.to_string_lossy());
         assert_eq!(found.as_deref(), Some(png.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symbolic_tint_does_not_erase_the_surrounding_frame() {
+        use cairo::{Context, Format, ImageSurface};
+        use maple_theme::Rgba;
+
+        // A real PNG path ending in -symbolic selects the tinting branch.
+        let dir = std::env::temp_dir().join(format!(
+            "maple-symbolic-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("maple-test-symbolic-symbolic.png");
+        let icon = ImageSurface::create(Format::ARgb32, 2, 2).unwrap();
+        {
+            let icon_cr = Context::new(&icon).unwrap();
+            icon_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            icon_cr.paint().unwrap();
+        }
+        let mut encoded = Vec::new();
+        icon.write_to_png(&mut encoded).unwrap();
+        std::fs::write(&png, encoded).unwrap();
+
+        let mut frame = ImageSurface::create(Format::ARgb32, 32, 32).unwrap();
+        let cr = Context::new(&frame).unwrap();
+        cr.set_source_rgba(0.2, 0.4, 0.6, 1.0);
+        cr.paint().unwrap();
+        assert!(draw_icon_name(
+            &cr,
+            &png.to_string_lossy(),
+            2.0,
+            16.0,
+            16.0,
+            Rgba::new(1.0, 0.0, 0.0, 1.0),
+        ));
+        drop(cr);
+
+        let stride = frame.stride() as usize;
+        let data = frame.data().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            &data[i..i + 4]
+        };
+        // Cairo ARgb32 is native-endian BGRA in memory. Far from the icon,
+        // the original destination must survive byte for byte.
+        assert_eq!(pixel(0, 0), &[153, 102, 51, 255]);
+        assert_eq!(pixel(31, 31), &[153, 102, 51, 255]);
+        assert_eq!(pixel(0, 31), &[153, 102, 51, 255]);
+        assert_eq!(pixel(31, 0), &[153, 102, 51, 255]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

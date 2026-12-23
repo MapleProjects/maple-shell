@@ -25,7 +25,7 @@
 
 use maple_core::render::{
     draw_icon, draw_text, fill_rounded, measure_text, paint_circular_outline,
-    paint_circular_progress, };
+    paint_circular_progress, stroke_rounded, };
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
@@ -138,6 +138,14 @@ pub struct Bar {
     status_hits: Vec<(f64, f64, f64, f64)>,
     /// Rects of the tray icons: (x, y, w, h, service, path).
     tray_hits: Vec<(f64, f64, f64, f64, String, String)>,
+    /// The tray overflow box (Windows-style chevron) is open.
+    tray_open: bool,
+    /// Rects of the tray icons inside the open box: (x, y, w, h, service, path).
+    tray_box_hits: Vec<(f64, f64, f64, f64, String, String)>,
+    /// The chevron button that opens/closes the box.
+    tray_toggle_hit: Option<(f64, f64, f64, f64)>,
+    /// How many tray icons stay visible on the bar when the box is closed.
+    tray_visible: usize,
     /// Slot the active-workspace indicator is heading to.
     indicator_target: f64,
     /// Leading edge of the active indicator (fast, end4-pC's `idx1`).
@@ -176,6 +184,22 @@ const RESOURCES_HIT: usize = 9998;
 
 /// Base index for tray-icon hover tracking.
 const TRAY_HIT_BASE: usize = 20_000;
+
+/// Sentinel hover index for the tray overflow chevron.
+const TRAY_TOGGLE_HIT: usize = 19_999;
+
+/// Base index for the tray icons inside the open overflow box.
+const TRAY_BOX_HIT_BASE: usize = 30_000;
+
+/// How many tray icons stay on the bar before the rest go into the box.
+const TRAY_VISIBLE: usize = 3;
+
+/// Width of the overflow box, in design pixels.
+const TRAY_BOX_W: f64 = 168.0;
+/// Height of one row inside the overflow box.
+const TRAY_BOX_ROW: f64 = 30.0;
+/// Padding inside the overflow box.
+const TRAY_BOX_PAD: f64 = 6.0;
 
 /// Sentinel hover index for the launcher button (workspaces use 0..n).
 const LAUNCHER_HIT: usize = 9999;
@@ -221,7 +245,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -377,6 +401,8 @@ impl Module for Bar {
         self.hover_trail.snap(slot);
         self.hover_alpha.snap(0.0);
         self.occ = vec![maple_core::anim::Anim::new(0.0); shown as usize];
+        self.tray_visible = TRAY_VISIBLE;
+        self.tray_open = false;
         self.clock.reset();
     }
 
@@ -910,10 +936,19 @@ impl Module for Bar {
         }
 
         // ---- Tray: background apps (Discord, Telegram, ZapZap…) ----
-        // Painted above the status icons, bottom-up, each with its real icon
-        // when the item exposes one and a Material Symbol fallback otherwise.
+        //
+        // Windows-style overflow: only the first `TRAY_VISIBLE` icons stay on
+        // the bar; the rest live in a box that the chevron opens. The box is
+        // painted AFTER the strip so it floats over the bar instead of being
+        // clipped by it.
         self.tray_hits.clear();
-        for (i, item) in self.state.tray.iter().rev().enumerate() {
+        self.tray_box_hits.clear();
+        self.tray_toggle_hit = None;
+        let tray_total = self.state.tray.len();
+        let tray_visible = self.tray_visible.min(tray_total);
+        let tray_overflow = tray_total > tray_visible;
+        let mut tray_anchor_y = by;
+        for (i, item) in self.state.tray.iter().take(tray_visible).enumerate() {
             by -= theme.px(24.0);
             let hit = (0.0, by, w, theme.px(24.0));
             self.tray_hits.push((hit.0, hit.1, hit.2, hit.3, item.service.clone(), item.path.clone()));
@@ -932,13 +967,13 @@ impl Module for Bar {
             }
             // The SNI icon field is either a themed icon name or a file path.
             let drawn = !item.icon.is_empty()
-                && maple_core::appicon::draw_app_icon(
+                && maple_core::appicon::draw_icon_name(
                     cr,
                     &item.icon,
-                    &item.title,
                     theme.px(16.0),
                     cx,
                     by + theme.px(12.0),
+                    icon_color,
                 );
             if !drawn {
                 draw_icon(
@@ -952,6 +987,36 @@ impl Module for Bar {
                     by + theme.px(12.0),
                 );
             }
+        }
+        if tray_overflow {
+            // Chevron: opens the box with the hidden icons.
+            by -= theme.px(24.0);
+            tray_anchor_y = by;
+            let hit = (0.0, by, w, theme.px(24.0));
+            self.tray_toggle_hit = Some(hit);
+            let hovered = self.hovered == Some(TRAY_TOGGLE_HIT);
+            if hovered || self.tray_open {
+                let r = theme.px(11.0);
+                fill_rounded(
+                    cr,
+                    cx - r,
+                    by + theme.px(12.0) - r,
+                    r * 2.0,
+                    r * 2.0,
+                    r,
+                    theme.colors.layer2_hover,
+                );
+            }
+            draw_icon(
+                cr,
+                theme,
+                if self.tray_open { "expand_less" } else { "expand_more" },
+                theme.px(18.0),
+                icon_color,
+                0.9,
+                cx,
+                by + theme.px(12.0),
+            );
         }
 
         // Status icons stacked bottom-up, each with a hover highlight.
@@ -1001,6 +1066,104 @@ impl Module for Bar {
                 false,
             );
         }
+
+        // ---- Tray overflow box (Windows-style) ----
+        //
+        // Painted last so it floats over the strip: the surface is only as
+        // wide as the bar, so the box is drawn inside it, anchored to the
+        // chevron and growing upward. It lists the icons that did not fit on
+        // the bar, each with its app title.
+        if self.tray_open && tray_overflow {
+            let hidden: Vec<&TrayItem> = self.state.tray.iter().skip(tray_visible).collect();
+            let box_w = theme.px(TRAY_BOX_W).min(w - theme.px(4.0)).max(theme.px(60.0));
+            let box_x = (w - box_w).max(0.0);
+            let row_h = theme.px(TRAY_BOX_ROW);
+            let pad = theme.px(TRAY_BOX_PAD);
+            let box_h = pad * 2.0 + row_h * hidden.len() as f64;
+            let box_y = (tray_anchor_y - box_h - theme.px(4.0)).max(theme.px(4.0));
+            let radius = theme.rounding.normal as f64;
+            let bg = theme.surface_for("bar", 2);
+            fill_rounded(cr, box_x, box_y, box_w, box_h, radius, bg);
+            stroke_rounded(
+                cr,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+                radius,
+                1.0,
+                theme.colors.outline_variant.with_alpha(0.35),
+            );
+            let mut ry = box_y + pad;
+            for (i, item) in hidden.iter().enumerate() {
+                let hit = (box_x, ry, box_w, row_h);
+                self.tray_box_hits.push((
+                    hit.0,
+                    hit.1,
+                    hit.2,
+                    hit.3,
+                    item.service.clone(),
+                    item.path.clone(),
+                ));
+                if self.hovered == Some(TRAY_BOX_HIT_BASE + i) {
+                    fill_rounded(
+                        cr,
+                        box_x + theme.px(2.0),
+                        ry + theme.px(1.0),
+                        box_w - theme.px(4.0),
+                        row_h - theme.px(2.0),
+                        theme.rounding.small as f64,
+                        theme.colors.layer2_hover,
+                    );
+                }
+                let icon_cx = box_x + pad + theme.px(10.0);
+                let icon_cy = ry + row_h / 2.0;
+                let drawn = !item.icon.is_empty()
+                    && maple_core::appicon::draw_icon_name(
+                        cr,
+                        &item.icon,
+                        theme.px(16.0),
+                        icon_cx,
+                        icon_cy,
+                        icon_color,
+                    );
+                if !drawn {
+                    draw_icon(
+                        cr,
+                        theme,
+                        "notifications",
+                        theme.px(16.0),
+                        icon_color,
+                        0.9,
+                        icon_cx,
+                        icon_cy,
+                    );
+                }
+                let label = if item.title.is_empty() {
+                    item.service.rsplit('.').next().unwrap_or("app").to_string()
+                } else {
+                    item.title.clone()
+                };
+                let text_x = box_x + pad + theme.px(26.0);
+                let text_w = (box_x + box_w - pad - text_x).max(theme.px(20.0));
+                let (_, th) = measure_text(&label, &theme.fonts.family.main, smallest, pango::Weight::Normal);
+                draw_text(
+                    cr,
+                    &label,
+                    &theme.fonts.family.main,
+                    smallest,
+                    pango::Weight::Normal,
+                    icon_color,
+                    1.0,
+                    text_x,
+                    icon_cy - th / 2.0,
+                    Some(text_w),
+                    true,
+                );
+                ry += row_h;
+            }
+        }
+
     }
 
     fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
@@ -1227,6 +1390,24 @@ impl Module for Bar {
                 _ => Flow::Idle,
             },
             ModuleEvent::PointerPress(1, x, y) => {
+                // Tray icon inside the open overflow box: activate the app.
+                if let Some((_, _, _, _, service, path)) = self
+                    .tray_box_hits
+                    .iter()
+                    .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
+                    .cloned()
+                {
+                    activate_tray_item(&service, &path);
+                    self.tray_open = false;
+                    return Flow::Redraw;
+                }
+                // Chevron: open/close the overflow box.
+                if let Some((hx, hy, hw, hh)) = self.tray_toggle_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        self.tray_open = !self.tray_open;
+                        return Flow::Redraw;
+                    }
+                }
                 // Tray icon: activate the background app (StatusNotifierItem
                 // `Activate`), which is how Discord/Telegram/ZapZap raise their
                 // window from the tray.
@@ -1289,6 +1470,27 @@ impl Module for Bar {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
                         if self.hovered != Some(LAUNCHER_HIT) {
                             self.hovered = Some(LAUNCHER_HIT);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
+                // Icons inside the open overflow box.
+                for (i, (hx, hy, hw, hh, _, _)) in self.tray_box_hits.iter().enumerate() {
+                    if x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh {
+                        let idx = TRAY_BOX_HIT_BASE + i;
+                        if self.hovered != Some(idx) {
+                            self.hovered = Some(idx);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
+                // Chevron that opens the overflow box.
+                if let Some((hx, hy, hw, hh)) = self.tray_toggle_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        if self.hovered != Some(TRAY_TOGGLE_HIT) {
+                            self.hovered = Some(TRAY_TOGGLE_HIT);
                             return Flow::Redraw;
                         }
                         return Flow::Idle;
@@ -1650,5 +1852,114 @@ mod tests {
         assert!(!bar.hidden_on("eDP-1"), "the other monitor must keep its bar");
         // No output name (single-surface fallback) keeps the old global rule.
         assert!(bar.hidden_on(""));
+    }
+
+    /// Build a cairo context backed by an in-memory image, so `draw()` can be
+    /// exercised without a Wayland surface.
+    fn test_context(w: i32, h: i32) -> (pangocairo::cairo::ImageSurface, Context) {
+        let surf = pangocairo::cairo::ImageSurface::create(
+            pangocairo::cairo::Format::ARgb32,
+            w,
+            h,
+        )
+        .expect("image surface");
+        let cr = Context::new(&surf).expect("cairo context");
+        (surf, cr)
+    }
+
+    fn test_size(w: u32, h: u32) -> SurfaceSize {
+        SurfaceSize {
+            width: w,
+            height: h,
+            scale: 1,
+            output: maple_core::OutputName::new("eDP-1"),
+        }
+    }
+
+    fn tray_item(n: usize) -> TrayItem {
+        TrayItem {
+            service: format!("org.example.App{n}"),
+            path: "/StatusNotifierItem".into(),
+            title: format!("App {n}"),
+            icon: String::new(),
+        }
+    }
+
+    /// Windows-style overflow: with more icons than fit, the bar keeps
+    /// `TRAY_VISIBLE` of them, shows a chevron, and the rest live in a box that
+    /// the chevron opens.
+    #[test]
+    fn tray_overflow_box_opens_and_lists_the_hidden_icons() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.tray = (0..5).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(46, 1080);
+        let size = test_size(46, 1080);
+
+        // Closed: 3 icons on the bar, a chevron, no box.
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_hits.len(), TRAY_VISIBLE, "only the first icons stay on the bar");
+        assert!(bar.tray_toggle_hit.is_some(), "the chevron must be drawn when icons overflow");
+        assert!(bar.tray_box_hits.is_empty(), "the box must stay closed until the chevron is clicked");
+
+        // Click the chevron: the box opens with the 2 hidden icons.
+        let (hx, hy, hw, hh) = bar.tray_toggle_hit.expect("chevron rect");
+        let flow = bar.event(
+            ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0),
+            &theme,
+        );
+        assert!(matches!(flow, Flow::Redraw), "opening the box must repaint");
+        assert!(bar.tray_open, "the chevron click must open the box");
+
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_box_hits.len(), 2, "the box lists exactly the hidden icons");
+        assert_eq!(bar.tray_box_hits[0].4, "org.example.App3");
+        assert_eq!(bar.tray_box_hits[1].4, "org.example.App4");
+
+        // Clicking the chevron again closes it.
+        let (hx, hy, hw, hh) = bar.tray_toggle_hit.expect("chevron rect");
+        bar.event(ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0), &theme);
+        assert!(!bar.tray_open, "the second click must close the box");
+    }
+
+    /// With few icons there is nothing to overflow: no chevron, no box.
+    #[test]
+    fn tray_without_overflow_has_no_chevron() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.tray = (0..2).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(46, 1080);
+        bar.draw(&cr, &theme, test_size(46, 1080));
+        assert_eq!(bar.tray_hits.len(), 2);
+        assert!(bar.tray_toggle_hit.is_none(), "no chevron when every icon fits");
+    }
+
+    /// The bar must paint its top zones (workspaces, resources, clock) even
+    /// when the tray has items: the tray lives at the bottom and must not
+    /// push the rest of the bar out of the surface.
+    #[test]
+    fn bar_draws_workspaces_and_clock() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.tray = (0..3).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(36, 1080);
+        bar.draw(&cr, &theme, test_size(36, 1080));
+        assert!(
+            !bar.ws_hits.is_empty(),
+            "workspaces must be drawn: ws_hits is empty"
+        );
+        // Every workspace slot must fall inside the surface height.
+        for (_, y, _, h, _) in &bar.ws_hits {
+            assert!(
+                *y >= 0.0 && y + h <= 1080.0,
+                "workspace slot out of bounds: y={y} h={h}"
+            );
+        }
+        // The launcher sits at the bottom and must be inside the surface too.
+        let (_, ly, _, lh) = bar.launcher_hit.expect("launcher rect");
+        assert!(ly >= 0.0 && ly + lh <= 1080.0, "launcher out of bounds: y={ly} h={lh}");
     }
 }

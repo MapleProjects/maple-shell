@@ -773,6 +773,14 @@ impl LayerApp {
                     tm.elapsed().as_micros()
                 );
             }
+            // Dump each module separately: all shell processes used to write
+            // the same path, so the last module to repaint hid the bar's frame.
+            if std::env::var_os("MAPLE_DUMP_FRAME").is_some() {
+                let path = format!("/tmp/maple-frame-{}.png", self.spec.name);
+                if let Ok(mut f) = std::fs::File::create(path) {
+                    let _ = cairo_surf.write_to_png(&mut f);
+                }
+            }
         }
 
         surf.layer.wl_surface().damage_buffer(0, 0, phys_w, phys_h);
