@@ -87,12 +87,15 @@ impl Item {
 }
 
 /// Default dock contents: the things that used to clutter the left bar.
+///
+/// The notification bell is deliberately absent: the user does not want it in
+/// the dock. It is still accepted in the config for backwards compatibility,
+/// but `visible_items` filters it out.
 fn default_items() -> Vec<Item> {
     vec![
         Item::Wifi,
         Item::Ethernet,
         Item::Bluetooth,
-        Item::Notifications,
         Item::Volume,
         Item::Settings,
         Item::Power,
@@ -231,11 +234,14 @@ impl SideDock {
         }
     }
 
-    /// Items actually drawn: Ethernet only when a cable is present.
+    /// Items actually drawn: Ethernet only when a cable is present, and the
+    /// notification bell is never drawn (the user does not want it in the
+    /// dock; notifications still reach the sidebar through the other icons).
     fn visible_items(&self) -> Vec<Item> {
         self.items
             .iter()
             .filter(|i| **i != Item::Ethernet || self.state.ethernet)
+            .filter(|i| **i != Item::Notifications)
             .cloned()
             .collect()
     }
