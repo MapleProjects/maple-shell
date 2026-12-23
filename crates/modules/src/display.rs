@@ -31,6 +31,42 @@ pub struct Monitor {
     pub available_modes: Vec<String>,
     /// `true` when the monitor is currently enabled.
     pub enabled: bool,
+    /// Output whose image this monitor mirrors, or `None` when independent.
+    /// Hyprland calls this field `mirror`; `monitors -j` reports `mirrorOf`.
+    pub mirror_of: Option<String>,
+}
+
+/// Presentation mode shared by every connected output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationMode {
+    /// Every enabled output has an independent area in the desktop.
+    Extend,
+    /// Every other enabled output mirrors `source`.
+    Duplicate,
+    /// Only `source` remains enabled; all other outputs are disabled.
+    Single,
+    /// Outputs were arranged manually and do not match a preset exactly.
+    Custom,
+}
+
+impl PresentationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Extend => "Extender",
+            Self::Duplicate => "Duplicar",
+            Self::Single => "Solo esta pantalla",
+            Self::Custom => "Personalizado",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Extend => "open_in_full",
+            Self::Duplicate => "content_copy",
+            Self::Single => "desktop_windows",
+            Self::Custom => "tune",
+        }
+    }
 }
 
 impl Monitor {
@@ -79,6 +115,16 @@ pub fn monitors_from_json(v: &Value) -> Vec<Monitor> {
     let Some(arr) = v.as_array() else {
         return Vec::new();
     };
+    // `mirrorOf` is a name on some Hyprland versions and a numeric output ID
+    // on others. Resolve IDs against the same snapshot before building models.
+    let id_names: std::collections::HashMap<String, String> = arr
+        .iter()
+        .filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            let name = m["name"].as_str()?;
+            Some((id.to_string(), name.to_string()))
+        })
+        .collect();
     arr.iter()
         .map(|m| {
             let disabled = m["disabled"].as_bool().unwrap_or(false);
@@ -103,6 +149,15 @@ pub fn monitors_from_json(v: &Value) -> Vec<Monitor> {
                     })
                     .unwrap_or_default(),
                 enabled: !disabled,
+                mirror_of: m["mirrorOf"]
+                    .as_str()
+                    .filter(|name| !name.is_empty() && *name != "none")
+                    .map(|name| {
+                        id_names
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| name.to_string())
+                    }),
             }
         })
         .collect()
@@ -132,6 +187,134 @@ pub fn reconcile_monitor_selection(
         .unwrap_or(0)
 }
 
+/// Infer the current presentation mode from the compositor snapshot.
+pub fn presentation_mode(monitors: &[Monitor], _selected: usize) -> PresentationMode {
+    let enabled: Vec<&Monitor> = monitors.iter().filter(|m| m.enabled).collect();
+    if enabled.len() <= 1 {
+        return PresentationMode::Single;
+    }
+    if enabled.iter().any(|m| m.mirror_of.is_some()) {
+        return PresentationMode::Duplicate;
+    }
+
+    // A true extended layout has no overlapping outputs. Comparing only with
+    // the selected output misclassified three-monitor and same-position setups.
+    for (index, a) in enabled.iter().enumerate() {
+        for b in enabled.iter().skip(index + 1) {
+            if rectangles_overlap(a, b) {
+                return PresentationMode::Custom;
+            }
+        }
+    }
+    PresentationMode::Extend
+}
+
+/// Whether two enabled outputs occupy the same logical desktop area.
+fn rectangles_overlap(a: &Monitor, b: &Monitor) -> bool {
+    let (aw, ah) = logical_size(a);
+    let (bw, bh) = logical_size(b);
+    a.x < b.x + bw && a.x + aw > b.x && a.y < b.y + bh && a.y + ah > b.y
+}
+
+/// Scaled and transformed output size, matching Hyprland's layout units.
+fn logical_size(m: &Monitor) -> (i32, i32) {
+    let (width, height) = if m.transform % 2 == 1 {
+        (m.height, m.width)
+    } else {
+        (m.width, m.height)
+    };
+    let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+    (
+        ((width as f64 / scale).round() as i32).max(1),
+        ((height as f64 / scale).round() as i32).max(1),
+    )
+}
+
+/// Compute every output's configuration for a presentation mode.
+///
+/// `source` is the selected output. Extend places outputs left-to-right using
+/// their scaled/transformed logical size. Duplicate leaves the source
+/// independent and points every other output at it. Single disables the rest.
+pub fn presentation_layout(
+    monitors: &[Monitor],
+    source: usize,
+    mode: PresentationMode,
+) -> Result<Vec<Monitor>, String> {
+    let source_monitor = monitors
+        .get(source)
+        .ok_or_else(|| "Selecciona una pantalla válida".to_string())?;
+    if mode != PresentationMode::Single && monitors.len() < 2 {
+        return Err("Conecta otra pantalla para usar este modo".into());
+    }
+
+    if mode == PresentationMode::Custom {
+        return Err("Personalizado es un estado de solo lectura; elige Extender, Duplicar o Solo esta pantalla".into());
+    }
+
+    let mut layout = monitors.to_vec();
+    // A disabled output can report 0x0 and no refresh. Resolve its real mode
+    // before deriving positions; otherwise Extender and Duplicar would fail
+    // while trying to reactivate it instead of using availableModes.
+    for monitor in &mut layout {
+        if monitor.width == 0 || monitor.height == 0 || monitor.refresh <= 0.0 {
+            if let Some((width, height, refresh)) = mode_for_enable(monitor) {
+                monitor.width = width;
+                monitor.height = height;
+                monitor.refresh = refresh;
+            }
+        }
+    }
+    match mode {
+        PresentationMode::Extend => {
+            let mut next_x = 0;
+            for monitor in &mut layout {
+                monitor.mirror_of = None;
+                monitor.disabled = false;
+                monitor.enabled = true;
+                monitor.x = next_x;
+                monitor.y = 0;
+                next_x += logical_width(monitor).max(1);
+            }
+        }
+        PresentationMode::Duplicate => {
+            let source_name = source_monitor.name.clone();
+            for (index, monitor) in layout.iter_mut().enumerate() {
+                monitor.disabled = false;
+                monitor.enabled = true;
+                if index == source {
+                    monitor.mirror_of = None;
+                    monitor.x = 0;
+                    monitor.y = 0;
+                } else {
+                    monitor.mirror_of = Some(source_name.clone());
+                    monitor.x = 0;
+                    monitor.y = 0;
+                }
+            }
+        }
+        PresentationMode::Custom => unreachable!("Custom was rejected above"),
+        PresentationMode::Single => {
+            for (index, monitor) in layout.iter_mut().enumerate() {
+                let active = index == source;
+                monitor.mirror_of = None;
+                monitor.disabled = !active;
+                monitor.enabled = active;
+                if active {
+                    monitor.x = 0;
+                    monitor.y = 0;
+                }
+            }
+        }
+    }
+    Ok(layout)
+}
+
+/// Logical width used to place outputs without overlap. Hyprland positions
+/// outputs using scaled and transformed resolution, not the raw mode size.
+pub fn logical_width(m: &Monitor) -> i32 {
+    logical_size(m).0
+}
+
 /// Return a usable mode for an output that is currently disabled.
 ///
 /// Disabled outputs can report 0x0 and no current refresh rate. Reusing those
@@ -143,11 +326,9 @@ pub fn mode_for_enable(m: &Monitor) -> Option<(u32, u32, f64)> {
     m.available_modes.iter().find_map(|mode| parse_mode(mode))
 }
 
-/// Apply one monitor's settings live through the Lua API.
-///
-/// `hyprctl eval` runs the snippet in the compositor; `hl.monitor({...})`
-/// reconfigures the output immediately, exactly like a config reload would.
-pub fn apply_monitor(m: &Monitor) -> Result<(), String> {
+/// Build the Lua statement for one monitor. Keeping this separate from the
+/// process call lets tests verify mirror clearing and field preservation.
+pub fn monitor_lua(m: &Monitor) -> Result<String, String> {
     let mut fields = vec![format!("output = \"{}\"", m.name)];
     if m.disabled {
         fields.push("disabled = true".to_string());
@@ -165,11 +346,25 @@ pub fn apply_monitor(m: &Monitor) -> Result<(), String> {
         fields.push(format!("mode = \"{}\"", enabled.mode_string()));
         fields.push(format!("position = \"{}x{}\"", enabled.x, enabled.y));
         fields.push(format!("scale = {}", enabled.scale));
+        // Always send mirror, including an empty value: omitting it preserves
+        // the previous mirror and Extender would remain duplicated.
+        fields.push(format!(
+            "mirror = \"{}\"",
+            enabled.mirror_of.as_deref().unwrap_or("")
+        ));
         if enabled.transform != 0 {
             fields.push(format!("transform = {}", enabled.transform));
         }
     }
-    let code = format!("hl.monitor({{ {} }})", fields.join(", "));
+    Ok(format!("hl.monitor({{ {} }})", fields.join(", ")))
+}
+
+/// Apply one monitor's settings live through the Lua API.
+///
+/// `hyprctl eval` runs the snippet in the compositor; `hl.monitor({...})`
+/// reconfigures the output immediately, exactly like a config reload would.
+pub fn apply_monitor(m: &Monitor) -> Result<(), String> {
+    let code = monitor_lua(m)?;
     let out = std::process::Command::new("hyprctl")
         .args(["eval", &code])
         .output()
@@ -264,39 +459,60 @@ fn extract_output(block: &str) -> Option<String> {
 
 /// Fields this panel owns. Everything else in an existing block is carried
 /// over verbatim so editing the scale does not wipe the HDR setup.
-const MANAGED_FIELDS: [&str; 5] = ["output", "mode", "position", "scale", "transform"];
+const MANAGED_FIELDS: [&str; 6] = ["output", "mode", "position", "scale", "transform", "mirror"];
 
 /// Render the block for one monitor, preserving the fields this panel does not
 /// manage by reading them back from the existing block.
 fn render_block(m: &Monitor, existing: &str) -> String {
     let mut lines = vec!["hl.monitor({".to_string()];
     lines.push(format!("    output = \"{}\",", m.name));
+
     if m.disabled {
-        lines.push("    disabled = true,".to_string());
-    } else {
-        // A disabled output may have reported 0x0 / -1,-1. Persist a valid
-        // mode and position too, otherwise the next Hyprland reload disables
-        // it again even though the live toggle succeeded.
-        let (width, height, refresh) = mode_for_enable(m).unwrap_or((m.width, m.height, m.refresh));
-        let enabled = Monitor {
-            width,
-            height,
-            refresh,
-            x: m.x.max(0),
-            y: m.y.max(0),
-            ..m.clone()
-        };
-        lines.push(format!("    mode = \"{}\",", enabled.mode_string()));
-        lines.push(format!("    position = \"{}x{}\",", enabled.x, enabled.y));
-        lines.push(format!("    scale = {},", enabled.scale));
-        if enabled.transform != 0 {
-            lines.push(format!("    transform = {},", enabled.transform));
+        // A disabled snapshot can be 0x0/-1,-1. Keep every persisted setting
+        // verbatim instead of replacing it with fabricated snapshot values.
+        // Only the enable flag and a stale mirror are owned by this operation.
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            let Some((key, _)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            if matches!(key, "output" | "disabled" | "mirror") {
+                continue;
+            }
+            lines.push(format!("    {trimmed}"));
         }
+        lines.push("    disabled = true,".to_string());
+        lines.push("})".to_string());
+        return lines.join("\n");
     }
+
+    let (width, height, refresh) =
+        mode_for_enable(m).unwrap_or((m.width, m.height, m.refresh));
+    let enabled = Monitor {
+        width,
+        height,
+        refresh,
+        x: m.x.max(0),
+        y: m.y.max(0),
+        ..m.clone()
+    };
+    lines.push(format!("    mode = \"{}\",", enabled.mode_string()));
+    lines.push(format!("    position = \"{}x{}\",", enabled.x, enabled.y));
+    lines.push(format!("    scale = {},", enabled.scale));
+    if let Some(source) = enabled.mirror_of.as_deref().filter(|name| !name.is_empty()) {
+        lines.push(format!("    mirror = \"{}\",", source));
+    }
+    if enabled.transform != 0 {
+        lines.push(format!("    transform = {},", enabled.transform));
+    }
+
     // Carry over every field the panel does not manage.
     for line in existing.lines() {
         let trimmed = line.trim();
-        let Some((key, _)) = trimmed.split_once('=') else { continue };
+        let Some((key, _)) = trimmed.split_once('=') else {
+            continue;
+        };
         let key = key.trim();
         if key.is_empty() || MANAGED_FIELDS.contains(&key) || key == "disabled" {
             continue;
@@ -579,6 +795,223 @@ mod tests {
     fn an_empty_monitor_list_has_a_safe_selection() {
         let current = vec![monitor("eDP-1", true)];
         assert_eq!(reconcile_monitor_selection(&current, 0, &[]), 0);
+    }
+
+    fn presentation_monitors() -> Vec<Monitor> {
+        vec![
+            Monitor {
+                name: "eDP-1".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 120.0,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                enabled: true,
+                focused: true,
+                available_modes: vec!["1920x1080@120.00Hz".into()],
+                ..Default::default()
+            },
+            Monitor {
+                name: "HDMI-A-1".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60.0,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                enabled: true,
+                available_modes: vec!["1920x1080@60.00Hz".into()],
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn extend_layout_places_outputs_side_by_side_without_mirror() {
+        let layout = presentation_layout(
+            &presentation_monitors(),
+            0,
+            PresentationMode::Extend,
+        )
+        .unwrap();
+        assert_eq!(layout[0].x, 0);
+        assert_eq!(layout[1].x, 1920);
+        assert!(layout.iter().all(|m| m.enabled && !m.disabled));
+        assert!(layout.iter().all(|m| m.mirror_of.is_none()));
+        assert_eq!(presentation_mode(&layout, 0), PresentationMode::Extend);
+    }
+
+    #[test]
+    fn extend_layout_accounts_for_scale_and_rotation() {
+        let mut monitors = presentation_monitors();
+        monitors[1].scale = 2.0;
+        monitors[1].transform = 1;
+        let layout = presentation_layout(&monitors, 0, PresentationMode::Extend).unwrap();
+        assert_eq!(logical_width(&layout[1]), 540);
+        assert_eq!(layout[1].x, 1920);
+    }
+
+    #[test]
+    fn duplicate_layout_mirrors_every_other_output_to_the_selection() {
+        let layout = presentation_layout(
+            &presentation_monitors(),
+            1,
+            PresentationMode::Duplicate,
+        )
+        .unwrap();
+        assert_eq!(layout[1].mirror_of, None);
+        assert_eq!(layout[0].mirror_of.as_deref(), Some("HDMI-A-1"));
+        assert!(layout.iter().all(|m| m.enabled && !m.disabled));
+        assert_eq!(presentation_mode(&layout, 1), PresentationMode::Duplicate);
+    }
+
+    #[test]
+    fn single_layout_disables_every_output_except_the_selection() {
+        let layout = presentation_layout(
+            &presentation_monitors(),
+            1,
+            PresentationMode::Single,
+        )
+        .unwrap();
+        assert!(layout[0].disabled && !layout[0].enabled);
+        assert!(!layout[1].disabled && layout[1].enabled);
+        assert!(layout.iter().all(|m| m.mirror_of.is_none()));
+        assert_eq!(presentation_mode(&layout, 1), PresentationMode::Single);
+    }
+
+    #[test]
+    fn presentation_modes_require_a_second_output_except_single() {
+        let one = &presentation_monitors()[..1];
+        assert!(presentation_layout(one, 0, PresentationMode::Extend).is_err());
+        assert!(presentation_layout(one, 0, PresentationMode::Duplicate).is_err());
+        assert!(presentation_layout(one, 0, PresentationMode::Single).is_ok());
+    }
+
+    #[test]
+    fn mirror_is_applied_and_persisted_without_losing_unmanaged_fields() {
+        let original = "hl.monitor({\n    output = \"HDMI-A-1\",\n    mode = \"1920x1080@60.00\",\n    position = \"0x0\",\n    bitdepth = 10,\n    cm = \"hdr\",\n})\n";
+        let mut monitor = presentation_monitors().remove(1);
+        monitor.mirror_of = Some("eDP-1".into());
+        let out = upsert_block(original, &monitor);
+        assert!(out.contains("mirror = \"eDP-1\""), "mirror missing: {out}");
+        assert!(out.contains("bitdepth = 10"), "bitdepth lost: {out}");
+        assert!(out.contains("cm = \"hdr\""), "colorspace lost: {out}");
+
+        let without_mirror = Monitor {
+            mirror_of: None,
+            ..monitor
+        };
+        let extended = upsert_block(&out, &without_mirror);
+        assert!(!extended.contains("mirror ="), "stale mirror survived: {extended}");
+        assert!(extended.contains("bitdepth = 10"), "HDR lost on extend: {extended}");
+    }
+
+    #[test]
+    fn overlapping_outputs_without_mirror_are_custom_not_duplicate() {
+        let monitors = presentation_monitors();
+        assert_eq!(presentation_mode(&monitors, 0), PresentationMode::Custom);
+    }
+
+    #[test]
+    fn three_extended_outputs_are_not_misclassified() {
+        let mut monitors = presentation_monitors();
+        monitors.push(Monitor {
+            name: "DP-1".into(),
+            width: 1280,
+            height: 720,
+            refresh: 60.0,
+            x: 3840,
+            y: 0,
+            scale: 1.0,
+            enabled: true,
+            ..Default::default()
+        });
+        monitors[1].x = 1920;
+        assert_eq!(presentation_mode(&monitors, 0), PresentationMode::Extend);
+    }
+
+    #[test]
+    fn lua_clears_mirror_when_returning_to_extend() {
+        let mut monitor = presentation_monitors().remove(1);
+        monitor.mirror_of = Some("eDP-1".into());
+        let duplicated = monitor_lua(&monitor).unwrap();
+        assert!(duplicated.contains("mirror = \"eDP-1\""), "{duplicated}");
+
+        monitor.mirror_of = None;
+        let extended = monitor_lua(&monitor).unwrap();
+        assert!(extended.contains("mirror = \"\""), "mirror not cleared: {extended}");
+    }
+
+    #[test]
+    fn numeric_mirror_ids_are_resolved_to_output_names() {
+        let payload = serde_json::json!([
+            {"id": 0, "name": "eDP-1", "mirrorOf": "none", "disabled": false},
+            {"id": 2, "name": "HDMI-A-1", "mirrorOf": "0", "disabled": false}
+        ]);
+        let monitors = monitors_from_json(&payload);
+        assert_eq!(monitors[1].mirror_of.as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn reactivating_a_zero_sized_output_uses_its_available_mode() {
+        let mut monitors = presentation_monitors();
+        monitors[1].width = 0;
+        monitors[1].height = 0;
+        monitors[1].refresh = 0.0;
+        monitors[1].x = -1;
+        monitors[1].y = -1;
+        monitors[1].enabled = false;
+        monitors[1].disabled = true;
+
+        let layout = presentation_layout(&monitors, 0, PresentationMode::Extend).unwrap();
+        assert_eq!((layout[1].width, layout[1].height), (1920, 1080));
+        assert_eq!(layout[1].refresh, 60.0);
+        assert_eq!((layout[1].x, layout[1].y), (1920, 0));
+        assert!(layout[1].enabled && !layout[1].disabled);
+        assert!(monitor_lua(&layout[1]).unwrap().contains("mode = \"1920x1080@60.00\""));
+    }
+
+    #[test]
+    fn disabling_preserves_mode_scale_transform_and_unmanaged_fields() {
+        let original = "hl.monitor({\n    output = \"HDMI-A-1\",\n    mode = \"1920x1080@60.00\",\n    position = \"1920x0\",\n    scale = 1.25,\n    transform = 1,\n    bitdepth = 10,\n    cm = \"hdr\",\n})\n";
+        let mut monitor = presentation_monitors().remove(1);
+        monitor.width = 0;
+        monitor.height = 0;
+        monitor.refresh = 0.0;
+        monitor.x = -1;
+        monitor.y = -1;
+        monitor.scale = 1.0;
+        monitor.transform = 0;
+        monitor.mirror_of = Some("eDP-1".into());
+        monitor.disabled = true;
+        monitor.enabled = false;
+
+        let out = upsert_block(original, &monitor);
+        assert!(out.contains("disabled = true"), "disable flag missing: {out}");
+        assert!(out.contains("mode = \"1920x1080@60.00\""), "mode lost: {out}");
+        assert!(out.contains("position = \"1920x0\""), "position lost: {out}");
+        assert!(out.contains("scale = 1.25"), "scale lost: {out}");
+        assert!(out.contains("transform = 1"), "transform lost: {out}");
+        assert!(out.contains("bitdepth = 10"), "bitdepth lost: {out}");
+        assert!(out.contains("cm = \"hdr\""), "colorspace lost: {out}");
+        assert!(!out.contains("mirror ="), "stale mirror survived: {out}");
+    }
+
+    #[test]
+    fn disabling_without_a_snapshot_mode_does_not_fabricate_one() {
+        let original = "hl.monitor({\n    output = \"HDMI-A-1\",\n    mode = \"2560x1440@144.00\",\n    position = \"1920x0\",\n    scale = 1.25,\n    transform = 1,\n    bitdepth = 10,\n})\n";
+        let monitor = Monitor {
+            name: "HDMI-A-1".into(),
+            disabled: true,
+            enabled: false,
+            ..Default::default()
+        };
+        let out = upsert_block(original, &monitor);
+        assert!(out.contains("mode = \"2560x1440@144.00\""), "{out}");
+        assert!(out.contains("scale = 1.25"), "{out}");
+        assert!(!out.contains("0x0@0.00"), "{out}");
+        assert!(out.contains("disabled = true"), "{out}");
     }
 
     #[test]

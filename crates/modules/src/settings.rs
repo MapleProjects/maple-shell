@@ -451,6 +451,8 @@ enum Action {
     NudgeMonitorY(i32),
     /// Re-read the monitor list from the compositor.
     RefreshMonitors,
+    /// Apply a presentation mode to every connected output.
+    SetPresentationMode(super::display::PresentationMode),
 }
 
 /// Result of the last Wi-Fi connection attempt, shared with the worker thread.
@@ -1152,6 +1154,60 @@ impl Settings {
         };
         // Re-read so the panel shows what the compositor actually accepted
         // (a mode the output rejects leaves the old one in place).
+        self.refresh_monitors();
+    }
+
+    /// Apply a presentation mode to all outputs and persist every block.
+    /// Duplicate and Single must configure the selected source before the
+    /// other outputs: applying a mirror first leaves mirrorOf empty, and
+    /// disabling its source first can break the output being selected.
+    fn commit_presentation_mode(&mut self, mode: super::display::PresentationMode) {
+        let layout = match super::display::presentation_layout(
+            &self.monitors,
+            self.selected_monitor,
+            mode,
+        ) {
+            Ok(layout) => layout,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let ordered: Vec<super::display::Monitor> = if matches!(
+            mode,
+            super::display::PresentationMode::Duplicate
+                | super::display::PresentationMode::Single
+        ) {
+            let mut ordered = Vec::with_capacity(layout.len());
+            if let Some(source) = layout.get(self.selected_monitor).cloned() {
+                ordered.push(source);
+            }
+            ordered.extend(
+                layout
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != self.selected_monitor)
+                    .map(|(_, monitor)| monitor.clone()),
+            );
+            ordered
+        } else {
+            layout.clone()
+        };
+
+        let mut failures = Vec::new();
+        for monitor in &ordered {
+            if let Err(error) = super::display::apply_monitor(monitor) {
+                failures.push(format!("{}: {error}", monitor.name));
+            }
+            if let Err(error) = super::display::save_monitor(monitor) {
+                failures.push(format!("{}: {error}", monitor.name));
+            }
+        }
+        self.status = if failures.is_empty() {
+            format!("Modo {} aplicado", mode.label().to_lowercase())
+        } else {
+            format!("No se pudo aplicar por completo: {}", failures.join(" · "))
+        };
         self.refresh_monitors();
     }
 
@@ -2484,6 +2540,9 @@ impl Module for Settings {
                         Action::RefreshMonitors => {
                             self.refresh_monitors();
                             self.status = "Monitores actualizados".into();
+                        }
+                        Action::SetPresentationMode(mode) => {
+                            self.commit_presentation_mode(mode);
                         }
                         Action::ToggleMonitorEnabled => {
                             if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
@@ -4186,6 +4245,105 @@ impl Settings {
 
         // ---- Layout preview: the monitors drawn to scale ----
         cy = self.draw_monitor_layout(cr, theme, x, cy, w);
+
+        // ---- Presentation mode ----
+        cy = self.section_label(cr, theme, x, cy, w, "Modo de presentación");
+        let current_mode = super::display::presentation_mode(&self.monitors, self.selected_monitor);
+        for mode in [
+            super::display::PresentationMode::Extend,
+            super::display::PresentationMode::Duplicate,
+            super::display::PresentationMode::Single,
+        ] {
+            let action = Action::SetPresentationMode(mode);
+            let selected = current_mode == mode;
+            let hover = self.hover_for(&action);
+            let row_h = self.s(46.0);
+            let bg = if selected {
+                theme.colors.primary_container
+            } else {
+                self.card_bg(theme, 2)
+            };
+            fill_rounded(cr, x, cy, w, row_h, theme.rounding.small as f64, bg);
+            if hover > 0.002 {
+                fill_rounded(
+                    cr,
+                    x,
+                    cy,
+                    w,
+                    row_h,
+                    theme.rounding.small as f64,
+                    self.state_layer(theme, hover),
+                );
+            }
+            let fg = if selected {
+                theme.colors.on_primary_container
+            } else {
+                theme.colors.on_layer2
+            };
+            draw_icon(
+                cr,
+                theme,
+                mode.icon(),
+                self.s(18.0),
+                if selected { theme.colors.primary } else { fg },
+                1.0,
+                x + self.s(22.0),
+                cy + row_h / 2.0,
+            );
+            draw_text(
+                cr,
+                mode.label(),
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Medium,
+                fg,
+                1.0,
+                x + self.s(42.0),
+                cy + self.s(13.0),
+                Some(w - self.s(90.0)),
+                true,
+            );
+            if selected {
+                draw_icon(
+                    cr,
+                    theme,
+                    "check_circle",
+                    self.s(18.0),
+                    theme.colors.primary,
+                    1.0,
+                    x + w - self.s(22.0),
+                    cy + row_h / 2.0,
+                );
+            }
+            self.hits.push(Hit {
+                x,
+                y: cy,
+                w,
+                h: row_h,
+                action,
+            });
+            cy += row_h + self.s(6.0);
+        }
+        if self.monitors.len() > 1 {
+            cy = self.draw_info(
+                cr,
+                theme,
+                x,
+                cy,
+                w,
+                match current_mode {
+                    super::display::PresentationMode::Extend =>
+                        "Cada pantalla tiene su propio espacio. Usa Posición X/Y para organizarlas.",
+                    super::display::PresentationMode::Duplicate =>
+                        "Las demás pantallas duplican la imagen de la pantalla seleccionada.",
+                    super::display::PresentationMode::Single =>
+                        "Solo la pantalla seleccionada está activa; las demás se desactivan.",
+                    super::display::PresentationMode::Custom =>
+                        "Distribución personalizada. Elige un modo para aplicarla a todas las pantallas.",
+                },
+            );
+        }
+        cy += self.s(8.0);
 
         // ---- Selected monitor header ----
         draw_text(
