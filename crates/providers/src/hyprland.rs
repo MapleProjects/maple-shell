@@ -23,6 +23,21 @@ pub fn event_socket_path() -> Option<PathBuf> {
     None
 }
 
+/// Read and publish the complete monitor list.
+///
+/// Kept separate from the other state: a hotplug event must update the whole
+/// list, not just forward the event name, or late UI subscribers never learn
+/// which outputs were added or removed.
+fn publish_monitors(client: &mut Option<Client>) {
+    // Include disabled outputs: a connected HDMI with disabled=true must stay
+    // visible in Settings so the user can switch it back on.
+    if let Ok(out) = Command::new("hyprctl").args(["monitors", "all", "-j"]).output() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            publish(client, "hyprland.monitors", v);
+        }
+    }
+}
+
 /// Publish an initial snapshot of workspaces, active window and monitors.
 fn publish_snapshot(client: &mut Option<Client>) {
     if let Ok(out) = Command::new("hyprctl").args(["workspaces", "-j"]).output() {
@@ -35,11 +50,7 @@ fn publish_snapshot(client: &mut Option<Client>) {
             publish(client, "hyprland.activewindow", v);
         }
     }
-    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-            publish(client, "hyprland.monitors", v);
-        }
-    }
+    publish_monitors(client);
     publish_active_workspace(client);
     publish_clients(client);
 }
@@ -162,13 +173,18 @@ pub fn run() {
     // meant it only ran when an event arrived, so a quiet desktop (or a
     // fullscreen game swallowing events) never refreshed the state and the
     // shell stayed hidden after switching workspaces.
+    //
+    // It re-publishes the WHOLE snapshot, not only `clients`: a module that
+    // starts after the initial snapshot (or restarts) would otherwise never
+    // receive `hyprland.workspaces` / `hyprland.activeworkspace` until the next
+    // workspace event, leaving the bar with an empty workspace list.
     {
         std::thread::spawn(move || {
             // Its own bus connection: `Client` is not `Clone`.
             let mut ticker: Option<Client> = Client::connect_default().ok();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                publish_clients(&mut ticker);
+                publish_snapshot(&mut ticker);
             }
         });
     }
@@ -222,8 +238,18 @@ fn handle_event(client: &mut Option<Client>, line: &str) {
             publish(client, "hyprland.window_event", payload);
             publish_clients(client);
         }
-        "monitoradded" | "monitorremoved" | "monitoraddedv2" => {
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
             publish(client, "hyprland.monitor_event", payload);
+            // The socket event can arrive while the DRM output is still being
+            // configured. Publish immediately and once more shortly after so
+            // the settings page gets the final name, mode and enabled state.
+            publish_monitors(client);
+            let mut delayed: Option<Client> = Client::connect_default().ok();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                publish_monitors(&mut delayed);
+            });
+            publish_clients(client);
         }
         _ => {
             publish(client, "hyprland.event", payload);

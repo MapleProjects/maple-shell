@@ -33,7 +33,7 @@ pub fn spec() -> maple_core::Spec {
     // panel could only repaint on pointer events, so every hover was an
     // instant jump instead of a fade.
     .tick(std::time::Duration::from_millis(16))
-    .topics(&["theme.", "settings."])
+    .topics(&["theme.", "settings.", "hyprland.monitors", "hyprland.monitor_event"])
 }
 
 /// Pidfile used by `maple-shell toggle-settings`.
@@ -531,9 +531,8 @@ pub struct Settings {
     /// Monitors read from the compositor, and which one the page edits.
     monitors: Vec<super::display::Monitor>,
     selected_monitor: usize,
-    /// When the monitor list was last read, so the page does not fork
-    /// `hyprctl` on every frame.
-    monitors_at: Option<std::time::Instant>,
+    /// Name of the edited output, retained across hotplug list reordering.
+    selected_monitor_name: Option<String>,
     /// Hover wash 0..1 for the element under the pointer. Driven by the shared
     /// animation engine in `maple_core::anim`, so the panel and the bar move
     /// with the same timing and the same easing.
@@ -626,7 +625,7 @@ impl Settings {
             override_icon: String::new(),
             monitors: Vec::new(),
             selected_monitor: 0,
-            monitors_at: None,
+            selected_monitor_name: None,
             hover: maple_core::anim::Anim::new(0.0),
             page_anim: maple_core::anim::Anim::new(1.0),
             press: maple_core::anim::Anim::new(0.0),
@@ -1101,6 +1100,43 @@ impl Settings {
         self.page_anim.to(1.0, ms);
     }
 
+    /// Replace the monitor list and preserve the edited output by name.
+    /// Returns true when the visible state changed, so callers can repaint
+    /// without waking up for duplicate periodic snapshots.
+    fn refresh_monitors_from(&mut self, fresh: Vec<super::display::Monitor>) -> bool {
+        if fresh == self.monitors {
+            return false;
+        }
+        let selected_name = self
+            .monitors
+            .get(self.selected_monitor)
+            .map(|m| m.name.clone())
+            .or_else(|| self.selected_monitor_name.clone());
+        let previous = std::mem::replace(&mut self.monitors, fresh);
+        self.selected_monitor = super::display::reconcile_monitor_selection(
+            &previous,
+            self.selected_monitor,
+            &self.monitors,
+        );
+        // If the previous index was already stale, reconcile by the retained
+        // name as well; this covers a panel opened before the first snapshot.
+        if let Some(name) = selected_name {
+            if let Some(index) = self.monitors.iter().position(|m| m.name == name) {
+                self.selected_monitor = index;
+            }
+        }
+        self.selected_monitor_name = self
+            .monitors
+            .get(self.selected_monitor)
+            .map(|m| m.name.clone());
+        true
+    }
+
+    /// Read the current outputs once, for startup and explicit user actions.
+    fn refresh_monitors(&mut self) {
+        self.refresh_monitors_from(super::display::read_monitors());
+    }
+
     /// Apply one monitor's settings live and persist them.
     ///
     /// Both steps are best-effort: a failure to write the Lua file must not
@@ -1116,8 +1152,7 @@ impl Settings {
         };
         // Re-read so the panel shows what the compositor actually accepted
         // (a mode the output rejects leaves the old one in place).
-        self.monitors = super::display::read_monitors();
-        self.monitors_at = Some(std::time::Instant::now());
+        self.refresh_monitors();
     }
 
     fn cycle_color(&mut self, key: &str) {
@@ -1205,6 +1240,9 @@ impl Module for Settings {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(&path, std::process::id().to_string());
+        // Initial state only. Hotplug updates arrive on hyprland.monitors;
+        // draw_display must not fork hyprctl on every animation frame.
+        self.refresh_monitors();
     }
 
     fn draw(&mut self, cr: &Context, _theme: &Theme, size: SurfaceSize) {
@@ -2438,13 +2476,13 @@ impl Module for Settings {
                         // ---- Pantalla ----
                         Action::SelectMonitor(i) => {
                             self.selected_monitor = i;
+                            self.selected_monitor_name = self
+                                .monitors
+                                .get(i)
+                                .map(|m| m.name.clone());
                         }
                         Action::RefreshMonitors => {
-                            self.monitors = super::display::read_monitors();
-                            self.monitors_at = Some(std::time::Instant::now());
-                            if self.selected_monitor >= self.monitors.len() {
-                                self.selected_monitor = 0;
-                            }
+                            self.refresh_monitors();
                             self.status = "Monitores actualizados".into();
                         }
                         Action::ToggleMonitorEnabled => {
@@ -2698,6 +2736,14 @@ impl Module for Settings {
                     Flow::Idle
                 } else {
                     Flow::Exit
+                }
+            }
+            ModuleEvent::Bus(msg) if msg.topic == "hyprland.monitors" => {
+                let fresh = super::display::monitors_from_json(&msg.payload);
+                if self.refresh_monitors_from(fresh) {
+                    Flow::Redraw
+                } else {
+                    Flow::Idle
                 }
             }
             ModuleEvent::Configure(_) | ModuleEvent::ThemeChanged(_) => Flow::Redraw,
@@ -3199,7 +3245,6 @@ impl Settings {
             ("wifi", "Wi-Fi"),
             ("ethernet", "Ethernet"),
             ("bluetooth", "Bluetooth"),
-            ("notifications", "Notificaciones"),
             ("volume", "Volumen"),
             ("settings", "Ajustes"),
             ("power", "Apagar"),
@@ -4046,20 +4091,6 @@ impl Settings {
     /// live through `hyprctl eval` and persisted in `~/.config/hypr/monitors.lua`.
     fn draw_display(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
         let mut cy = y;
-
-        // Refresh the monitor list at most once per second: `hyprctl` is a
-        // fork, and this page repaints on every hover.
-        let stale = self
-            .monitors_at
-            .map(|t| t.elapsed() > std::time::Duration::from_secs(1))
-            .unwrap_or(true);
-        if stale {
-            self.monitors = super::display::read_monitors();
-            self.monitors_at = Some(std::time::Instant::now());
-            if self.selected_monitor >= self.monitors.len() {
-                self.selected_monitor = 0;
-            }
-        }
 
         if self.monitors.is_empty() {
             cy = self.draw_info(
