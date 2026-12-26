@@ -328,14 +328,38 @@ fn parse_volume_line(line: &str) -> Option<f64> {
 }
 
 /// Split `pactl list <kind>` output into one block per node.
+///
+/// The split is on a BLANK LINE, not on the literal `"\n\n"`: `pactl` emits
+/// `\r\n` on some builds and a trailing space on the blank line on others, and
+/// splitting on the exact two-byte sequence then returned the whole listing as
+/// a single block — one device instead of all of them. Splitting on "a line
+/// that is empty after trimming" works for every variant.
 fn pactl_blocks(kind: &str) -> Vec<String> {
     let Some(out) = run_cmd(&["pactl", "list", kind]) else {
         return Vec::new();
     };
-    out.split("\n\n")
-        .map(|b| b.trim().to_string())
-        .filter(|b| !b.is_empty())
-        .collect()
+    split_blocks(&out)
+}
+
+/// Pure block splitter, split out from [`pactl_blocks`] so it can be tested
+/// without a running audio server.
+fn split_blocks(out: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(current.join("\n"));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current.join("\n"));
+    }
+    blocks
 }
 
 /// Field value from a `pactl` block: `Name: foo` -> `foo`.
@@ -495,6 +519,38 @@ pub fn set_source_volume(name: &str, volume: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The block splitter must survive the CRLF and trailing-space variants
+    /// `pactl` emits on different builds. Splitting on the literal "\n\n"
+    /// returned the whole listing as ONE block, so the popover showed a single
+    /// device no matter how many were connected.
+    #[test]
+    fn pactl_blocks_splits_on_any_blank_line() {
+        let lf = "Sink #1\n\tName: a\n\tVolume: front-left: 65536 / 100% / 0 dB\n\nSink #2\n\tName: b\n";
+        let crlf = "Sink #1\r\n\tName: a\r\n\r\nSink #2\r\n\tName: b\r\n";
+        let spaced = "Sink #1\n\tName: a\n   \nSink #2\n\tName: b\n";
+        for raw in [lf, crlf, spaced] {
+            let blocks = split_blocks(raw);
+            assert_eq!(blocks.len(), 2, "expected 2 blocks from {raw:?}");
+            assert!(blocks[0].contains("Name: a"));
+            assert!(blocks[1].contains("Name: b"));
+        }
+    }
+
+    /// A device list is whatever the system reports: no name is special-cased.
+    #[test]
+    fn device_names_are_not_hardcoded() {
+        let raw = "Sink #7\n\tName: some_future_dac.usb\n\tDescription: Fancy USB DAC\n\tVolume: front-left: 32768 / 50% / -18 dB\n\tMute: no\n";
+        let blocks = split_blocks(raw);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(block_field(&blocks[0], "Name").as_deref(), Some("some_future_dac.usb"));
+        assert_eq!(
+            block_field(&blocks[0], "Description").as_deref(),
+            Some("Fancy USB DAC")
+        );
+        assert!((block_volume(&blocks[0]) - 0.5).abs() < 0.01);
+        assert!(!block_muted(&blocks[0]));
+    }
 
     #[test]
     fn fallback_prefers_headphones_over_hdmi() {

@@ -544,6 +544,9 @@ pub struct SideDock {
     last_size: SurfaceSize,
     /// Which device combobox is open in the volume popover, if any.
     open_combo: Option<Combo>,
+    /// True once the one-time setup in `init` has run. `init` is called on
+    /// every configure, so the setup must not repeat on each resize.
+    initialized: bool,
 }
 
 impl SideDock {
@@ -593,6 +596,7 @@ impl SideDock {
             pointer_output: String::new(),
             last_size: SurfaceSize::default(),
             open_combo: None,
+            initialized: false,
         }
     }
 
@@ -2664,6 +2668,15 @@ impl Module for SideDock {
         // surface is reconfigured on every resize — which is exactly what the
         // reveal animation causes. Snapping it to 0 restarted the animation on
         // each frame, so the popover never became visible.
+        //
+        // `clock.reset()` is also one-time only: resetting the frame clock on
+        // every configure made the first `advance(dt)` after a resize see a
+        // huge `dt`, which jumped the reveal to its end and read as the whole
+        // dock re-appearing.
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
         self.clock.reset();
     }
 
@@ -3123,6 +3136,30 @@ impl SideDock {
                             .collect()
                     })
                     .unwrap_or_default();
+                // A device can disappear while its combobox is open (headphones
+                // unplugged, USB DAC removed, HDMI monitor powered off). The
+                // list is rebuilt from the bus every 1.5 s, so the open combo
+                // must follow it: if the list it was showing is now empty, or
+                // the device it was pointing at is gone, close it instead of
+                // leaving a stale panel with rows that no longer exist.
+                if let Some(combo) = self.open_combo {
+                    let devices = match combo {
+                        Combo::Sink => &self.state.sinks,
+                        Combo::Source => &self.state.sources,
+                    };
+                    if devices.is_empty() {
+                        self.open_combo = None;
+                        return Flow::Resize;
+                    }
+                }
+                // A stream that stopped playing takes its slider with it: drop
+                // a drag that points at an index no longer in the list, or the
+                // next pointer move would write to a dead sink-input.
+                if let Some(Slider::Stream(idx)) = self.dragging {
+                    if !self.state.streams.iter().any(|s| s.index == idx) {
+                        self.dragging = None;
+                    }
+                }
                 Flow::Redraw
             }
             "notifications.state" => {

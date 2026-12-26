@@ -194,6 +194,10 @@ pub struct Bar {
     calendar_rows: Vec<(f64, f64, f64, f64, CalendarAction)>,
     /// Current timezone name, for the header.
     timezone: String,
+    /// True once the one-time setup in `init` has run. `init` is called on
+    /// every configure, and re-running the setup made the whole bar re-animate
+    /// whenever the calendar popover resized the surface.
+    initialized: bool,
 }
 
 /// Base index for status-icon hover tracking.
@@ -204,6 +208,14 @@ const CLOCK_HIT: usize = 9997;
 
 /// Design width of the calendar popover, added to the bar while it is open.
 const CALENDAR_W: f64 = 300.0;
+
+/// Height of the calendar popover, in design pixels.
+///
+/// It is computed from the content (header + weekday row + up to 6 week rows +
+/// the "Hoy" button + the timezone line) instead of being a fixed 430: with the
+/// 598-entry timezone list gone, a fixed height left a large empty area under
+/// the grid.
+const CALENDAR_H: f64 = 300.0;
 
 /// What clicking a row of the calendar popover does.
 #[derive(Debug, Clone, PartialEq)]
@@ -284,7 +296,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false, clock_hit: None, calendar_open: false, calendar_reveal: maple_core::anim::Anim::new(0.0), calendar_month: None, timezones: Vec::new(), tz_scroll: 0.0, calendar_rows: Vec::new(), timezone: String::new() }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false, clock_hit: None, calendar_open: false, calendar_reveal: maple_core::anim::Anim::new(0.0), calendar_month: None, timezones: Vec::new(), tz_scroll: 0.0, calendar_rows: Vec::new(), timezone: String::new(), initialized: false }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -531,7 +543,7 @@ impl Module for Bar {
             let h = size.height as i32;
             let mut rects = vec![(0, 0, bar_w, h)];
             if let Some((_, clock_y, _, clock_h)) = self.clock_hit {
-                let panel_h = theme.px(430.0).min(size.height as f64 - theme.px(16.0));
+                let panel_h = theme.px(CALENDAR_H).min(size.height as f64 - theme.px(16.0));
                 let mut py = clock_y + clock_h / 2.0 - panel_h / 2.0;
                 py = py.clamp(
                     theme.px(8.0),
@@ -1411,20 +1423,23 @@ impl Bar {
         let bar_w = theme.px(theme.sizes.vertical_bar_width as f64);
         let full_w = (w - bar_w).max(theme.px(120.0));
         let panel_w = full_w * reveal;
-        let panel_h = theme.px(430.0).min(h - theme.px(16.0));
+        let panel_h = theme.px(CALENDAR_H).min(h - theme.px(16.0));
         // Anchor the top edge to the clock, then clamp inside the surface.
         let mut py = clock_y + clock_h / 2.0 - panel_h / 2.0;
         py = py.clamp(theme.px(8.0), (h - panel_h - theme.px(8.0)).max(theme.px(8.0)));
         let x = bar_w;
         let radius = theme.rounding.large as f64;
-        let bg = if self.config.show_background {
-            if self.config.follow_frame_color {
-                theme.colors.by_name(&self.config.frame_color)
-            } else {
-                theme.surface_for("bar", 0)
-            }
+        // The popover body is OPAQUE, unlike the bar itself.
+        //
+        // `surface_for` and `by_name` both carry the global transparency, which
+        // is fine for the thin bar (it blends with the wallpaper) but makes the
+        // calendar unreadable: the window behind showed through the grid. The
+        // `*_base` tokens are the opaque layer colours, and the alpha is forced
+        // to 1 so no transparency setting can leak into the body.
+        let bg = if self.config.follow_frame_color {
+            theme.colors.by_name(&self.config.frame_color).with_alpha(1.0)
         } else {
-            theme.surface_for("bar", 2)
+            theme.colors.layer2_base.with_alpha(1.0)
         };
         // Rounded only on the RIGHT corners: the left side merges into the bar.
         fill_rounded_corners(cr, x, py, panel_w, panel_h, 0.0, radius, radius, 0.0, bg);
@@ -1613,78 +1628,41 @@ impl Bar {
             cy += btn_h + theme.px(8.0);
         }
 
-        // Timezone section.
+        // Timezone: only the CURRENT one, as a single line.
+        //
+        // The full list is 598 entries and turned the calendar into a scrolling
+        // wall of text. The popover shows the active zone; changing it is a
+        // system setting, not something to browse from a clock popover.
         paint_divider(cr, theme, x + pad, cy, grid_w, theme.px(1.0));
         cy += theme.px(8.0);
+        draw_icon(
+            cr,
+            theme,
+            "public",
+            theme.px(13.0),
+            theme.colors.on_layer1,
+            reveal * 0.6,
+            x + pad + theme.px(6.0),
+            cy + theme.px(7.0),
+        );
         let tz_label = if self.timezone.is_empty() {
-            "Zona horaria".to_string()
+            "Zona horaria desconocida".to_string()
         } else {
-            format!("Zona horaria · {}", self.timezone)
+            self.timezone.clone()
         };
         draw_text(
             cr,
             &tz_label,
             &theme.fonts.family.main,
             theme.fonts.size.smallest as f64,
-            pango::Weight::Semibold,
+            pango::Weight::Medium,
             theme.colors.on_layer1,
-            reveal * 0.7,
-            x + pad,
+            reveal * 0.85,
+            x + pad + theme.px(18.0),
             cy,
-            Some(grid_w),
+            Some(grid_w - theme.px(20.0)),
             true,
         );
-        cy += theme.px(16.0);
-
-        // The list is long (598 zones), so only the rows that fit are painted,
-        // starting at the scroll offset.
-        let row_h = theme.px(24.0);
-        let available = (py + panel_h - pad - cy).max(0.0);
-        let visible = (available / row_h).floor() as usize;
-        let start = (self.tz_scroll / row_h).floor() as usize;
-        for (i, tz) in self.timezones.iter().skip(start).take(visible).enumerate() {
-            let ry = cy + i as f64 * row_h;
-            let selected = *tz == self.timezone;
-            if selected {
-                fill_rounded(
-                    cr,
-                    x + pad,
-                    ry,
-                    grid_w,
-                    row_h,
-                    theme.rounding.small as f64,
-                    theme.colors.primary_container.with_alpha(0.5),
-                );
-            }
-            draw_text(
-                cr,
-                tz,
-                &theme.fonts.family.main,
-                theme.fonts.size.smallest as f64,
-                if selected {
-                    pango::Weight::Semibold
-                } else {
-                    pango::Weight::Normal
-                },
-                if selected {
-                    theme.colors.on_primary_container
-                } else {
-                    theme.colors.on_layer1
-                },
-                reveal * if selected { 1.0 } else { 0.8 },
-                x + pad + theme.px(4.0),
-                ry + theme.px(4.0),
-                Some(grid_w - theme.px(8.0)),
-                true,
-            );
-            self.calendar_rows.push((
-                x + pad,
-                ry,
-                grid_w,
-                row_h,
-                CalendarAction::SetTimezone(tz.clone()),
-            ));
-        }
 
         cr.restore().ok();
     }

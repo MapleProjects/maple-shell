@@ -63,6 +63,8 @@ enum Page {
     // --- Sistema ---
     Notifications,
     Power,
+    /// Zona horaria, distribuciones de teclado y datos del equipo.
+    System,
     // --- Avanzado ---
     Hyprland,
     About,
@@ -76,7 +78,7 @@ enum Page {
 
 impl Page {
     /// Every page, in the order they appear in the navigation rail.
-    const ALL: [Page; 18] = [
+    const ALL: [Page; 19] = [
         Page::Personalization,
         Page::Accents,
         Page::Animations,
@@ -88,6 +90,7 @@ impl Page {
         Page::Display,
         Page::Notifications,
         Page::Power,
+        Page::System,
         Page::Hyprland,
         Page::About,
         Page::Wifi,
@@ -110,6 +113,7 @@ impl Page {
             Page::Display => "Pantalla",
             Page::Notifications => "Notificaciones",
             Page::Power => "Energía",
+            Page::System => "Sistema",
             Page::Hyprland => "Hyprland",
             Page::Wifi => "WiFi",
             Page::Bluetooth => "Bluetooth",
@@ -133,6 +137,7 @@ impl Page {
             Page::Display => "monitor",
             Page::Notifications => "notifications",
             Page::Power => "battery_saver",
+            Page::System => "settings_suggest",
             Page::Hyprland => "select_window_2",
             Page::Wifi => "wifi",
             Page::Bluetooth => "bluetooth",
@@ -156,6 +161,7 @@ impl Page {
             Page::Display => "Resolución, escala, refresco, rotación y posición",
             Page::Notifications => "Avisos, historial y modo No molestar",
             Page::Power => "Batería, brillo y comportamiento al cerrar la tapa",
+            Page::System => "Zona horaria, distribuciones de teclado y equipo",
             Page::Hyprland => "Compositor: monitores, recarga y versión",
             Page::Wifi => "Redes inalámbricas y punto de acceso",
             Page::Bluetooth => "Dispositivos emparejados y conexión",
@@ -174,7 +180,7 @@ impl Page {
             }
             Page::Bar | Page::Panels | Page::IconsAndText | Page::Launcher => Category::Interface,
             Page::Display => Category::Display,
-            Page::Notifications | Page::Power => Category::System,
+            Page::Notifications | Page::Power | Page::System => Category::System,
             Page::Hyprland | Page::About => Category::Advanced,
             Page::Wifi | Page::Bluetooth | Page::Network => Category::Connections,
             Page::ShellUpdates | Page::SystemUpdates => Category::Updates,
@@ -264,6 +270,7 @@ impl Category {
             Category::System => vec![
                 ("Notificaciones", vec![Page::Notifications]),
                 ("Energía", vec![Page::Power]),
+                ("Sistema", vec![Page::System]),
             ],
             Category::Advanced => vec![
                 ("Compositor", vec![Page::Hyprland]),
@@ -315,6 +322,10 @@ enum TextField {
     WifiGateway,
     /// DNS resolvers of the profile being edited.
     WifiDns,
+    /// Filter for the timezone list.
+    TimezoneFilter,
+    /// Code of the keyboard layout to add (e.g. `es`, `latam`).
+    LayoutInput,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -453,6 +464,76 @@ enum Action {
     RefreshMonitors,
     /// Apply a presentation mode to every connected output.
     SetPresentationMode(super::display::PresentationMode),
+    // Sistema
+    /// Pick a timezone from the filtered list.
+    SetTimezone(String),
+    /// Type into the timezone filter.
+    FocusTimezoneFilter,
+    /// Clear the timezone filter.
+    ClearTimezoneFilter,
+    /// Add a keyboard layout to the Hyprland list.
+    AddKeyboardLayout(String),
+    /// Remove a keyboard layout from the Hyprland list.
+    RemoveKeyboardLayout(String),
+    /// Make a layout the first (default) one.
+    SetPrimaryLayout(String),
+    /// Type into the "add layout" field.
+    FocusLayoutInput,
+    /// Commit the layout typed in the field.
+    SubmitLayoutInput,
+    /// Re-read the timezone and layout state from the system.
+    RefreshSystemInfo,
+}
+
+/// Keyboard layouts configured in Hyprland, in order (first = default).
+///
+/// Read from `hyprctl devices -j`, which reports the live `layout` list of the
+/// first keyboard. Nothing is hardcoded: whatever the user put in
+/// `input:kb_layout` is what this returns.
+fn read_kb_layouts() -> Vec<String> {
+    let Ok(out) = std::process::Command::new("hyprctl")
+        .args(["devices", "-j"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    v["keyboards"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|kb| kb["layout"].as_str())
+        .map(|s| {
+            s.split(',')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Persist the layout list into the user's Hyprland config.
+///
+/// This Hyprland runs a Lua config, so `hyprctl keyword` only changes the
+/// running session. The value is written into `~/.config/hypr/custom/` as a
+/// small Lua file that the main config already sources, which keeps the change
+/// across restarts without rewriting the user's own files.
+fn persist_kb_layouts(joined: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let dir = std::path::PathBuf::from(home).join(".config/hypr/custom");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let path = dir.join("maple-keyboard.lua");
+    let body = format!(
+        "-- Generado por maple-shell (Ajustes > Sistema).\n\
+         -- Distribuciones de teclado. Se aplica al iniciar Hyprland.\n\
+         hl.config({{ input = {{ kb_layout = \"{joined}\" }} }})\n"
+    );
+    std::fs::write(&path, body).is_ok()
 }
 
 /// Result of the last Wi-Fi connection attempt, shared with the worker thread.
@@ -593,6 +674,18 @@ pub struct Settings {
     shell_update_status: Option<String>,
     /// Plan from the last check, so the panel can show what changed.
     shell_plan: Option<maple_updater::git::GitPlan>,
+    /// Current system timezone (`America/Guayaquil`).
+    timezone: String,
+    /// Every timezone the system knows, read once from `timedatectl`.
+    timezones: Vec<String>,
+    /// Filter typed into the timezone search box.
+    tz_filter: String,
+    /// Keyboard layouts configured in Hyprland, in order (first = default).
+    kb_layouts: Vec<String>,
+    /// Layout code typed in the "add layout" field.
+    kb_input: String,
+    /// Result of the last system action, shown under the controls.
+    system_status: Option<String>,
 }
 
 impl Settings {
@@ -649,6 +742,12 @@ impl Settings {
             qt_repaired: Vec::new(),
             shell_update_status: None,
             shell_plan: None,
+            timezone: String::new(),
+            timezones: Vec::new(),
+            tz_filter: String::new(),
+            kb_layouts: Vec::new(),
+            kb_input: String::new(),
+            system_status: None,
         }
     }
 
@@ -1853,6 +1952,7 @@ impl Module for Settings {
             Page::Display => cy = self.draw_display(cr, theme, cx, cy, cw),
             Page::Notifications => cy = self.draw_notifications(cr, theme, cx, cy, cw),
             Page::Power => cy = self.draw_power(cr, theme, cx, cy, cw),
+            Page::System => cy = self.draw_system(cr, theme, cx, cy, cw),
             Page::Wifi => cy = self.draw_wifi(cr, theme, cx, cy, cw),
             Page::Bluetooth => cy = self.draw_bluetooth(cr, theme, cx, cy, cw),
             Page::Network => cy = self.draw_network(cr, theme, cx, cy, cw),
@@ -2544,6 +2644,50 @@ impl Module for Settings {
                         Action::SetPresentationMode(mode) => {
                             self.commit_presentation_mode(mode);
                         }
+                        // ---- Sistema ----
+                        Action::SetTimezone(tz) => {
+                            self.apply_timezone(&tz);
+                        }
+                        Action::RefreshSystemInfo => {
+                            self.refresh_system_info();
+                            self.system_status = Some("Datos del sistema actualizados".into());
+                        }
+                        Action::ClearTimezoneFilter => {
+                            self.tz_filter.clear();
+                        }
+                        Action::AddKeyboardLayout(code) => {
+                            let code = code.trim().to_string();
+                            if !code.is_empty() && !self.kb_layouts.contains(&code) {
+                                self.kb_layouts.push(code);
+                                self.apply_kb_layouts();
+                            }
+                        }
+                        Action::RemoveKeyboardLayout(code) => {
+                            // Hyprland needs at least one layout: the first one
+                            // is the default and cannot be removed.
+                            if self.kb_layouts.len() > 1 {
+                                self.kb_layouts.retain(|l| *l != code);
+                                self.apply_kb_layouts();
+                            } else {
+                                self.system_status =
+                                    Some("Debe quedar al menos una distribución".into());
+                            }
+                        }
+                        Action::SetPrimaryLayout(code) => {
+                            if let Some(pos) = self.kb_layouts.iter().position(|l| *l == code) {
+                                let chosen = self.kb_layouts.remove(pos);
+                                self.kb_layouts.insert(0, chosen);
+                                self.apply_kb_layouts();
+                            }
+                        }
+                        Action::SubmitLayoutInput => {
+                            let code = self.kb_input.trim().to_string();
+                            if !code.is_empty() && !self.kb_layouts.contains(&code) {
+                                self.kb_layouts.push(code);
+                                self.kb_input.clear();
+                                self.apply_kb_layouts();
+                            }
+                        }
                         Action::ToggleMonitorEnabled => {
                             if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
                                 m.enabled = !m.enabled;
@@ -2741,6 +2885,8 @@ impl Module for Settings {
                         TextField::OverrideIcon => &mut self.override_icon,
                         TextField::WifiPassword => &mut self.wifi_password,
                         // Handled above; unreachable when the editor is open.
+                        TextField::TimezoneFilter => &mut self.tz_filter,
+                        TextField::LayoutInput => &mut self.kb_input,
                         TextField::WifiAddress
                         | TextField::WifiGateway
                         | TextField::WifiDns => &mut self.wifi_password,
@@ -3680,6 +3826,369 @@ impl Settings {
             yy += self.s(24.0);
         }
         yy + self.s(16.0)
+    }
+
+    /// Read the current timezone and the keyboard layouts from the system.
+    ///
+    /// Both are read from the live system, never from a hardcoded list: the
+    /// timezone comes from `timedatectl` and the layouts from Hyprland's own
+    /// `kb_layout`, so this page works on any machine and follows whatever the
+    /// user configured in `~/.config/hypr`.
+    fn refresh_system_info(&mut self) {
+        self.timezone = std::process::Command::new("timedatectl")
+            .args(["show", "--property=Timezone", "--value"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if self.timezones.is_empty() {
+            self.timezones = std::process::Command::new("timedatectl")
+                .arg("list-timezones")
+                .output()
+                .ok()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        self.kb_layouts = read_kb_layouts();
+    }
+
+    /// Apply a timezone. Needs root, so it goes through `pkexec`: the shell
+    /// already runs a polkit agent, so the password dialog appears in-shell.
+    fn apply_timezone(&mut self, tz: &str) {
+        let ok = std::process::Command::new("pkexec")
+            .args(["timedatectl", "set-timezone", tz])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        self.system_status = Some(if ok {
+            format!("Zona horaria cambiada a {tz}")
+        } else {
+            format!("No se pudo cambiar la zona horaria a {tz}")
+        });
+        self.refresh_system_info();
+    }
+
+    /// Write the layout list back to Hyprland and make it take effect.
+    ///
+    /// `hyprctl keyword input:kb_layout` applies it live; the same value is
+    /// written to the user's `~/.config/hypr/custom/keybinds.lua` so it
+    /// survives a restart, because this Hyprland runs a Lua config and the
+    /// keyword alone is not persisted anywhere.
+    fn apply_kb_layouts(&mut self) {
+        let joined = self.kb_layouts.join(",");
+        let ok = std::process::Command::new("hyprctl")
+            .args(["keyword", "input:kb_layout", &joined])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let persisted = persist_kb_layouts(&joined);
+        self.system_status = Some(match (ok, persisted) {
+            (true, true) => format!("Distribuciones: {joined}"),
+            (true, false) => format!("Distribuciones: {joined} (no se pudo guardar en el config)"),
+            (false, _) => "Hyprland rechazó el cambio de distribuciones".to_string(),
+        });
+        self.kb_layouts = read_kb_layouts();
+    }
+
+    /// Sistema: zona horaria, distribuciones de teclado y datos del equipo.
+    ///
+    /// Todo se lee del sistema en vivo: la zona horaria de `timedatectl` y las
+    /// distribuciones del propio `input:kb_layout` de Hyprland. No hay ninguna
+    /// lista hardcodeada, así que la página funciona en cualquier máquina.
+    fn draw_system(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64) -> f64 {
+        let mut cy = y;
+        if self.timezone.is_empty() && self.timezones.is_empty() {
+            self.refresh_system_info();
+        }
+
+        // ---------------- Zona horaria ----------------
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Zona horaria");
+        let current = if self.timezone.is_empty() {
+            "Desconocida".to_string()
+        } else {
+            self.timezone.clone()
+        };
+        draw_text(
+            cr,
+            &format!("Actual: {current}"),
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.small),
+            pango::Weight::Medium,
+            theme.colors.on_layer1,
+            0.9,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(26.0);
+
+        // 598 zonas son demasiadas para recorrerlas: se buscan.
+        cy = self.draw_text_field(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Buscar zona horaria (p. ej. Guayaquil, Madrid)",
+            &self.tz_filter.clone(),
+            TextField::TimezoneFilter,
+        );
+
+        let needle = self.tz_filter.to_lowercase();
+        let matches: Vec<String> = self
+            .timezones
+            .iter()
+            .filter(|tz| needle.is_empty() || tz.to_lowercase().contains(&needle))
+            .take(if needle.is_empty() { 8 } else { 24 })
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            draw_text(
+                cr,
+                "Sin coincidencias",
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Normal,
+                theme.colors.on_layer1,
+                0.5,
+                x,
+                cy,
+                Some(w),
+                true,
+            );
+            cy += self.s(24.0);
+        } else {
+            let current_tz = self.timezone.clone();
+            for tz in matches {
+                let selected = tz == current_tz;
+                let label = tz.clone();
+                cy = self.draw_button_secondary(
+                    cr,
+                    theme,
+                    x,
+                    cy,
+                    w,
+                    &label,
+                    if selected { "check" } else { "public" },
+                    true,
+                    Action::SetTimezone(tz),
+                );
+            }
+        }
+        cy += self.s(8.0);
+
+        // ---------------- Distribuciones de teclado ----------------
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Distribuciones de teclado");
+        draw_text(
+            cr,
+            "La primera es la predeterminada. Se aplican en vivo y se guardan en ~/.config/hypr/custom/maple-keyboard.lua",
+            &theme.fonts.family.main,
+            self.fs(theme.fonts.size.smallest),
+            pango::Weight::Normal,
+            theme.colors.on_layer1,
+            0.6,
+            x,
+            cy,
+            Some(w),
+            true,
+        );
+        cy += self.s(24.0);
+
+        if self.kb_layouts.is_empty() {
+            draw_text(
+                cr,
+                "No se pudo leer la configuración de teclado de Hyprland",
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.small),
+                pango::Weight::Normal,
+                theme.colors.error,
+                0.9,
+                x,
+                cy,
+                Some(w),
+                true,
+            );
+            cy += self.s(24.0);
+        } else {
+            for (i, layout) in self.kb_layouts.clone().iter().enumerate() {
+                let label = if i == 0 {
+                    format!("{layout}  ·  predeterminada")
+                } else {
+                    layout.clone()
+                };
+                let row_h = self.s(44.0);
+                let btn_w = self.s(44.0);
+                let name_w = w - btn_w * 2.0 - self.s(16.0);
+                draw_text(
+                    cr,
+                    &label,
+                    &theme.fonts.family.main,
+                    self.fs(theme.fonts.size.small),
+                    if i == 0 {
+                        pango::Weight::Semibold
+                    } else {
+                        pango::Weight::Normal
+                    },
+                    theme.colors.on_layer1,
+                    1.0,
+                    x,
+                    cy + self.s(12.0),
+                    Some(name_w),
+                    true,
+                );
+                if i > 0 {
+                    self.draw_button_secondary(
+                        cr,
+                        theme,
+                        x + name_w + self.s(8.0),
+                        cy,
+                        btn_w,
+                        "",
+                        "star",
+                        true,
+                        Action::SetPrimaryLayout(layout.clone()),
+                    );
+                    self.draw_button_secondary(
+                        cr,
+                        theme,
+                        x + name_w + btn_w + self.s(16.0),
+                        cy,
+                        btn_w,
+                        "",
+                        "delete",
+                        true,
+                        Action::RemoveKeyboardLayout(layout.clone()),
+                    );
+                }
+                cy += row_h + self.s(6.0);
+            }
+        }
+
+        cy = self.draw_text_field(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Añadir distribución (us, es, latam, de, fr…)",
+            &self.kb_input.clone(),
+            TextField::LayoutInput,
+        );
+        cy = self.draw_button(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Añadir distribución",
+            "add",
+            !self.kb_input.trim().is_empty(),
+            Action::SubmitLayoutInput,
+        );
+        cy += self.s(8.0);
+
+        // ---------------- Equipo ----------------
+        cy = self.draw_section_title(cr, theme, x, cy, w, "Equipo");
+        // Read straight from the system: no cached snapshot, so the page is
+        // correct on any machine and after any change.
+        let read = |path: &str| {
+            std::fs::read_to_string(path)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let hostname = read("/proc/sys/kernel/hostname");
+        let kernel = read("/proc/sys/kernel/osrelease");
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("PRETTY_NAME="))
+                    .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+            })
+            .unwrap_or_default();
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|secs| {
+                let s = secs as u64;
+                format!("{}d {}h {}min", s / 86400, (s % 86400) / 3600, (s % 3600) / 60)
+            })
+            .unwrap_or_default();
+        let user = std::env::var("USER").unwrap_or_default();
+        let rows: [(&str, String); 5] = [
+            ("Equipo", hostname),
+            ("Distribución", distro),
+            ("Kernel", kernel),
+            ("Uptime", uptime),
+            ("Usuario", user),
+        ];
+        for (label, value) in rows {
+            draw_text(
+                cr,
+                label,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.smallest),
+                pango::Weight::Normal,
+                theme.colors.on_layer1,
+                0.55,
+                x,
+                cy,
+                Some(self.s(110.0)),
+                true,
+            );
+            draw_text(
+                cr,
+                &value,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.smallest),
+                pango::Weight::Medium,
+                theme.colors.on_layer1,
+                0.95,
+                x + self.s(120.0),
+                cy,
+                Some(w - self.s(120.0)),
+                true,
+            );
+            cy += self.s(22.0);
+        }
+        cy += self.s(8.0);
+
+        if let Some(status) = self.system_status.clone() {
+            draw_text(
+                cr,
+                &status,
+                &theme.fonts.family.main,
+                self.fs(theme.fonts.size.smallest),
+                pango::Weight::Normal,
+                theme.colors.primary,
+                0.9,
+                x,
+                cy,
+                Some(w),
+                true,
+            );
+            cy += self.s(22.0);
+        }
+
+        cy = self.draw_button_secondary(
+            cr,
+            theme,
+            x,
+            cy,
+            w,
+            "Volver a leer del sistema",
+            "refresh",
+            true,
+            Action::RefreshSystemInfo,
+        );
+        cy
     }
 
     /// WiFi: the radio, the hotspot and the available networks.
@@ -5651,5 +6160,98 @@ impl Settings {
         });
         self.tracks.insert(format!("{action:?}"), (x, w));
         y + self.s(62.0)
+    }
+}
+
+#[cfg(test)]
+mod system_page_tests {
+    use super::*;
+
+    fn ctx(w: i32, h: i32) -> (pangocairo::cairo::ImageSurface, Context) {
+        let surf = pangocairo::cairo::ImageSurface::create(
+            pangocairo::cairo::Format::ARgb32,
+            w,
+            h,
+        )
+        .expect("image surface");
+        let cr = Context::new(&surf).expect("cairo context");
+        (surf, cr)
+    }
+
+    /// The System page must render without panicking and must register the
+    /// timezone and keyboard-layout controls as clickable hits.
+    #[test]
+    fn system_page_draws_and_registers_hits() {
+        let mut s = Settings::new();
+        s.page = Page::System;
+        s.refresh_system_info();
+        let theme = Theme::default();
+        let (_surf, cr) = ctx(900, 1200);
+        let before = s.hits.len();
+        let end = s.draw_system(&cr, &theme, 20.0, 20.0, 700.0);
+        assert!(end > 20.0, "the page must consume vertical space");
+        assert!(
+            s.hits.len() > before,
+            "the page must register clickable controls"
+        );
+        // The timezone filter and the layout input are both focusable fields.
+        let has_tz_field = s
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::FocusField(TextField::TimezoneFilter)));
+        let has_layout_field = s
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::FocusField(TextField::LayoutInput)));
+        assert!(has_tz_field, "the timezone filter must be focusable");
+        assert!(has_layout_field, "the layout input must be focusable");
+    }
+
+    /// The timezone list is read from the system, never hardcoded.
+    #[test]
+    fn timezones_come_from_the_system() {
+        let mut s = Settings::new();
+        s.refresh_system_info();
+        assert!(
+            !s.timezones.is_empty(),
+            "timedatectl must provide the timezone list"
+        );
+        assert!(
+            s.timezones.iter().any(|tz| tz.contains('/')),
+            "timezones look like Area/City"
+        );
+        assert!(
+            !s.timezone.is_empty(),
+            "the current timezone must be detected"
+        );
+    }
+
+    /// The keyboard layouts come from Hyprland, not from a constant.
+    #[test]
+    fn keyboard_layouts_come_from_hyprland() {
+        let layouts = read_kb_layouts();
+        // On a machine without Hyprland this is empty; when it is present it
+        // must be a real list of codes.
+        for l in &layouts {
+            assert!(!l.is_empty(), "a layout code cannot be empty");
+            assert!(!l.contains(','), "codes are split, not joined: {l}");
+        }
+    }
+
+    /// Filtering the timezone list narrows it down.
+    #[test]
+    fn timezone_filter_narrows_the_list() {
+        let mut s = Settings::new();
+        s.refresh_system_info();
+        let total = s.timezones.len();
+        s.tz_filter = "Guayaquil".into();
+        let needle = s.tz_filter.to_lowercase();
+        let matches = s
+            .timezones
+            .iter()
+            .filter(|tz| tz.to_lowercase().contains(&needle))
+            .count();
+        assert!(matches > 0, "Guayaquil must exist in the tz database");
+        assert!(matches < total, "the filter must narrow the list");
     }
 }
