@@ -10,6 +10,12 @@
 /// since the Unix epoch into a calendar date without any table, which keeps
 /// this dependency-free.
 pub fn today_ymd() -> (i64, i64, i64) {
+    // LOCAL date, not the UTC day count: between 19:00 and 23:59 local time the
+    // UTC day is already tomorrow, so the calendar highlighted the wrong day.
+    if let Some(t) = maple_providers::localtime::now() {
+        return (t.year as i64, t.month as i64, t.day as i64);
+    }
+    // Fallback: civil-from-days on the UTC count.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

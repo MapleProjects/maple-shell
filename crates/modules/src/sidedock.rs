@@ -912,16 +912,18 @@ impl SideDock {
 
     /// Width of the surface: the strip, plus the popover while it is open.
     fn surface_width(&self, theme: &Theme) -> f64 {
-        let strip = theme.px(DOCK_WIDTH);
-        if self.open.is_none() {
-            return strip;
-        }
-        // Full width as soon as a popover opens. Animating the WIDTH would
-        // resize the layer surface on every frame, and each resize sends a new
-        // `configure` — a feedback loop that also re-runs `init`. The reveal
-        // animation lives inside the panel instead (slide + fade), which needs
-        // no compositor round-trip.
-        strip + theme.px(PANEL_W + PANEL_GAP)
+        // ALWAYS wide enough for a popover, even when none is open.
+        //
+        // Resizing the layer surface on open/close was the reason the whole dock
+        // re-animated: `apply_geometry` sets `configured = false` on a size
+        // change, so the surface stops painting until the compositor sends a new
+        // configure, and the frame that follows repaints everything from
+        // scratch. With a fixed size there is no configure, no full clear and no
+        // re-animation: only the popover's own reveal animates.
+        //
+        // The empty area is click-through (see `input_region`), so a wide
+        // surface costs nothing.
+        theme.px(DOCK_WIDTH) + theme.px(PANEL_W + PANEL_GAP)
     }
 
     /// Y of the icon for `item` inside the strip, in surface coordinates.
@@ -2682,16 +2684,16 @@ impl Module for SideDock {
 
     fn surface_size(&self, theme: &Theme) -> Option<(Option<u32>, Option<u32>, i32)> {
         let w = self.surface_width(theme).round().max(1.0) as u32;
-        // The surface must be tall enough for the popover too: the strip alone
-        // is only as tall as its icons, and a panel taller than that would be
-        // clipped by the surface edge. The strip stays vertically centred
-        // inside the taller surface (see `strip_top`).
+        // The height is FIXED too, tall enough for the tallest popover. Growing
+        // it on open would resize the surface and trigger the same full repaint
+        // the width used to cause. The strip stays vertically centred inside it
+        // (see `strip_top`), so the icons do not move.
         let strip = self.strip_height(theme);
-        let h = match self.open {
-            Some(item) => strip.max(self.panel_height(item, theme) + theme.px(PAD * 2.0)),
-            None => strip,
-        };
-        let h = h.round().max(1.0) as u32;
+        let tallest = Item::ALL
+            .iter()
+            .map(|i| self.panel_height(*i, theme) + theme.px(PAD * 2.0))
+            .fold(strip, f64::max);
+        let h = tallest.round().max(1.0) as u32;
         // -1 keeps the exclusive zone off: the dock floats over windows.
         Some((Some(w), Some(h), -1))
     }
@@ -2909,7 +2911,7 @@ impl Module for SideDock {
                             } else {
                                 Some(Combo::Sink)
                             };
-                            return Flow::Resize;
+                            return Flow::Redraw;
                         }
                         RowAction::OpenSourceCombo => {
                             self.open_combo = if self.open_combo == Some(Combo::Source) {
@@ -2917,12 +2919,12 @@ impl Module for SideDock {
                             } else {
                                 Some(Combo::Source)
                             };
-                            return Flow::Resize;
+                            return Flow::Redraw;
                         }
                         RowAction::SetSink(_) | RowAction::SetSource(_) => {
                             self.fire(row.action);
                             self.open_combo = None;
-                            return Flow::Resize;
+                            return Flow::Redraw;
                         }
                         _ => {}
                     }
@@ -2940,7 +2942,7 @@ impl Module for SideDock {
                 match item {
                     Some(item) if item.has_popover() => {
                         self.toggle_popover(item);
-                        Flow::Resize
+                        Flow::Redraw
                     }
                     Some(item) => {
                         // Action items fire directly.
@@ -2962,7 +2964,7 @@ impl Module for SideDock {
                         // closes it, like any popup.
                         if self.open.is_some() {
                             self.close_popover();
-                            return Flow::Resize;
+                            return Flow::Redraw;
                         }
                         Flow::Idle
                     }
@@ -2985,7 +2987,7 @@ impl Module for SideDock {
                 // The user interacted with something else: close the popover.
                 if self.open.is_some() {
                     self.close_popover();
-                    return Flow::Resize;
+                    return Flow::Redraw;
                 }
                 Flow::Idle
             }
@@ -3149,7 +3151,7 @@ impl SideDock {
                     };
                     if devices.is_empty() {
                         self.open_combo = None;
-                        return Flow::Resize;
+                        return Flow::Redraw;
                     }
                 }
                 // A stream that stopped playing takes its slider with it: drop

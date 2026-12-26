@@ -13,6 +13,7 @@ pub mod clock;
 pub mod hyprland;
 pub mod idle;
 pub mod keyboard;
+pub mod localtime;
 pub mod media;
 pub mod network;
 pub mod notifications;

@@ -515,14 +515,19 @@ impl Module for Bar {
         let bar_w = theme.pxi(theme.sizes.vertical_bar_width as f64);
         let hidden = self.hidden_on(output);
         let zone = if hidden { 0 } else { bar_w as i32 };
-        // While the calendar popover is open the surface widens to the right so
-        // the card has room. The exclusive zone stays at the bar width: the
-        // popover floats over windows, it must not push them.
-        let width = if self.calendar_open {
-            bar_w + theme.pxi(CALENDAR_W)
-        } else {
-            bar_w
-        };
+        // The surface is ALWAYS wide enough for the calendar popover, even when
+        // it is closed.
+        //
+        // Resizing the layer surface on open/close was the reason the whole bar
+        // re-animated: `apply_geometry` sets `configured = false` on a size
+        // change, so the surface stops painting until the compositor sends a new
+        // configure, and the frame that follows repaints everything from
+        // scratch. With a fixed size there is no configure, no full clear and no
+        // re-animation: only the popover's own reveal animates.
+        //
+        // The exclusive zone stays at the bar width, and `input_region` keeps
+        // the empty area click-through, so a wide surface costs nothing.
+        let width = bar_w + theme.pxi(CALENDAR_W);
         Some((Some(width), None, zone))
     }
 
@@ -534,14 +539,14 @@ impl Module for Bar {
         if self.hidden_on(size.output_name()) {
             return InputRegion::Empty;
         }
-        // While the calendar popover is open the surface is wider than the bar.
-        // Only the bar's column and the popover's card accept input: the empty
-        // area around the card must stay click-through, or the widened surface
-        // would swallow every click on the desktop next to the bar.
+        // The surface is always wider than the bar (it reserves room for the
+        // calendar popover), so the input region is ALWAYS restricted: the bar's
+        // column, plus the popover's card while it is open. Without this the
+        // reserved area would swallow every click on the desktop next to the bar.
+        let bar_w = theme.px(theme.sizes.vertical_bar_width as f64) as i32;
+        let h = size.height as i32;
+        let mut rects = vec![(0, 0, bar_w, h)];
         if self.calendar_open {
-            let bar_w = theme.px(theme.sizes.vertical_bar_width as f64) as i32;
-            let h = size.height as i32;
-            let mut rects = vec![(0, 0, bar_w, h)];
             if let Some((_, clock_y, _, clock_h)) = self.clock_hit {
                 let panel_h = theme.px(CALENDAR_H).min(size.height as f64 - theme.px(16.0));
                 let mut py = clock_y + clock_h / 2.0 - panel_h / 2.0;
@@ -552,9 +557,8 @@ impl Module for Bar {
                 let panel_w = (size.width as f64 - bar_w as f64).max(theme.px(120.0));
                 rects.push((bar_w, py as i32, panel_w as i32, panel_h as i32));
             }
-            return InputRegion::Rects(rects);
         }
-        InputRegion::Full
+        InputRegion::Rects(rects)
     }
 
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
@@ -1436,8 +1440,24 @@ impl Bar {
         // calendar unreadable: the window behind showed through the grid. The
         // `*_base` tokens are the opaque layer colours, and the alpha is forced
         // to 1 so no transparency setting can leak into the body.
+        // `by_name` returns the TRANSLUCENT token (`layer0` carries the global
+        // transparency), so forcing alpha 1 on it still left the window behind
+        // visible: the colour itself was already premultiplied against the
+        // wallpaper. The opaque `*_base` tokens are the only ones that give a
+        // solid body, so the popover always uses one of those.
         let bg = if self.config.follow_frame_color {
-            theme.colors.by_name(&self.config.frame_color).with_alpha(1.0)
+            match self.config.frame_color.as_str() {
+                "layer0" | "layer0Border" => theme.colors.layer0_base,
+                "layer1" => theme.colors.layer1_base,
+                "primary" => theme.colors.primary,
+                "secondary" => theme.colors.secondary,
+                "tertiary" => theme.colors.tertiary,
+                "primaryContainer" => theme.colors.primary_container,
+                "secondaryContainer" => theme.colors.secondary_container,
+                "tertiaryContainer" => theme.colors.tertiary_container,
+                _ => theme.colors.layer2_base,
+            }
+            .with_alpha(1.0)
         } else {
             theme.colors.layer2_base.with_alpha(1.0)
         };
@@ -1707,7 +1727,7 @@ impl Bar {
                     // While the calendar is animating the surface width follows
                     // the reveal, so the compositor has to resize.
                     if self.calendar_open && self.calendar_reveal.is_running() {
-                        return Flow::Resize;
+                        return Flow::Redraw;
                     }
                     Flow::Redraw
                 } else {
@@ -1921,7 +1941,7 @@ impl Bar {
                 if let Some((hx, hy, hw, hh)) = self.clock_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
                         self.toggle_calendar();
-                        return Flow::Resize;
+                        return Flow::Redraw;
                     }
                 }
                 // Tray icon inside the open overflow box: activate the app.
@@ -2182,34 +2202,35 @@ fn toggle_launcher() {
         .spawn();
 }
 
+/// Local hour, `HH`.
+///
+/// This used to be `(epoch / 3600) % 24`, which is UTC: on a machine set to
+/// `America/Guayaquil` (-05) the bar showed 20:17 while the desktop clock said
+/// 15:17. `SystemTime` carries no timezone, so the offset comes from libc's
+/// `localtime_r` (see `maple_providers::localtime`).
 fn current_hour() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{:02}", (secs / 3600) % 24)
+    match maple_providers::localtime::now() {
+        Some(t) => format!("{:02}", t.hour),
+        None => "--".to_string(),
+    }
 }
 
 fn current_minute() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{:02}", (secs / 60) % 60)
+    match maple_providers::localtime::now() {
+        Some(t) => format!("{:02}", t.minute),
+        None => "--".to_string(),
+    }
 }
 
-/// Short date as `DD/MM`.
+/// Short date as `DD/MM`, in LOCAL time.
+///
+/// The civil-from-days conversion was applied to the UTC day count, so between
+/// 19:00 and 23:59 local time the bar showed tomorrow's date.
 fn current_date() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let days = secs / 86400;
-    let z = days as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let _ = y;
-    format!("{d:02}/{m:02}")
+    match maple_providers::localtime::now() {
+        Some(t) => format!("{:02}/{:02}", t.day, t.month),
+        None => "--/--".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -2507,4 +2528,6 @@ mod tests {
         assert!(ly >= 0.0 && ly + lh <= 1080.0, "launcher out of bounds: y={ly} h={lh}");
     }
 }
+
+
 
