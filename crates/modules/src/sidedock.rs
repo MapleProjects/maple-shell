@@ -444,6 +444,14 @@ enum RowAction {
     SetSink(String),
     /// Make this the default input.
     SetSource(String),
+    /// Open the output device list.
+    OpenSinkCombo,
+    /// Open the input device list.
+    OpenSourceCombo,
+    /// Mute/unmute the default output.
+    ToggleMuteSink,
+    /// Mute/unmute the default input.
+    ToggleMuteSource,
     /// Mute/unmute this application.
     MuteStream(u32),
     /// Toggle the Wi-Fi radio.
@@ -478,6 +486,13 @@ enum RowAction {
     ClearNotifications,
     /// Pick a timezone.
     SetTimezone(String),
+}
+
+/// Which device combobox is open in the volume popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Combo {
+    Sink,
+    Source,
 }
 
 /// A slider being dragged inside a popover.
@@ -527,6 +542,8 @@ pub struct SideDock {
     /// compute how many rows fit without threading `size` through every
     /// `draw_*` signature.
     last_size: SurfaceSize,
+    /// Which device combobox is open in the volume popover, if any.
+    open_combo: Option<Combo>,
 }
 
 impl SideDock {
@@ -575,6 +592,7 @@ impl SideDock {
             scroll: 0.0,
             pointer_output: String::new(),
             last_size: SurfaceSize::default(),
+            open_combo: None,
         }
     }
 
@@ -771,6 +789,7 @@ impl SideDock {
         self.sliders.clear();
         self.dragging = None;
         self.scroll = 0.0;
+        self.open_combo = None;
     }
 
     /// Open a popover, or close it when it is already open.
@@ -780,6 +799,7 @@ impl SideDock {
             return;
         }
         self.open = Some(item);
+        self.open_combo = None;
         self.reveal.snap(0.0);
         self.reveal.to(1.0, self.theme.animation.medium_ms);
         self.scroll = 0.0;
@@ -836,6 +856,11 @@ impl SideDock {
             }
             RowAction::SetSink(name) => maple_providers::audio::set_default_sink(&name),
             RowAction::SetSource(name) => maple_providers::audio::set_default_source(&name),
+            // The combobox buttons are handled in `event()`: they toggle
+            // `open_combo` instead of running an action.
+            RowAction::OpenSinkCombo | RowAction::OpenSourceCombo => {}
+            RowAction::ToggleMuteSink => maple_providers::audio::toggle_mute(),
+            RowAction::ToggleMuteSource => maple_providers::audio::toggle_mic_mute(),
             RowAction::MuteStream(index) => maple_providers::audio::toggle_stream_mute(index),
             RowAction::CopyClipboard(id) => maple_providers::clipboard::restore(&id),
             RowAction::ClearNotifications => publish("notifications.clear", serde_json::json!({})),
@@ -950,19 +975,30 @@ impl SideDock {
                 n * theme.px(52.0) + theme.px(40.0)
             }
             Item::Volume => {
-                // Master slider + output list + input list + per-app streams.
-                let sinks = self.state.sinks.len().max(1) as f64;
-                let sources = self.state.sources.len().max(1) as f64;
+                // Two device buttons on top, the unfolded list when a combobox
+                // is open, then the per-app streams. Every block is counted:
+                // the card is clipped to its own height, so a block left out
+                // here is a block painted outside the body.
                 let streams = self.state.streams.len() as f64;
-                theme.px(56.0)
-                    + sinks * row
-                    + theme.px(24.0)
-                    + sources * row
-                    + if streams > 0.0 {
-                        theme.px(24.0) + streams * theme.px(46.0)
+                let list = match self.open_combo {
+                    Some(Combo::Sink) => self.state.sinks.len() as f64,
+                    Some(Combo::Source) => self.state.sources.len() as f64,
+                    None => 0.0,
+                };
+                theme.px(46.0) // the two device buttons
+                    + theme.px(8.0) // gap under them
+                    + if list > 0.0 {
+                        list * theme.px(ROW_H) + theme.px(14.0)
                     } else {
                         0.0
                     }
+                    + theme.px(18.0) // "Aplicaciones" heading
+                    + if streams > 0.0 {
+                        streams * theme.px(46.0)
+                    } else {
+                        theme.px(16.0) // "Nada reproduciéndose"
+                    }
+                    + theme.px(8.0) // breathing room at the bottom
             }
             Item::Microphone => self.state.sources.len().max(1) as f64 * row + theme.px(56.0),
             Item::Brightness => theme.px(56.0),
@@ -995,7 +1031,10 @@ impl SideDock {
     /// the left so it reads as growing out of the bezel.
     fn draw_strip_bg(&self, cr: &Context, theme: &Theme, w: f64, top: f64, h: f64) {
         let radius = theme.rounding.large as f64;
-        let base = self.background.unwrap_or(theme.colors.layer2);
+        // `layer2_base` is the OPAQUE layer colour: `layer2` already carries
+        // the global transparency, and a popover that lets the window behind
+        // bleed through is unreadable.
+        let base = self.background.unwrap_or(theme.colors.layer2_base);
         let bg = base.transparentize(1.0 - self.opacity);
         // The strip is only `DOCK_WIDTH` wide and lives at the RIGHT edge of
         // the surface: while a popover is open the surface is much wider, and
@@ -1042,8 +1081,16 @@ impl SideDock {
         // The reveal animates the panel's WIDTH, anchored at the strip: it
         // unfolds leftwards from the icon instead of sliding in from nowhere.
         let radius = theme.rounding.large as f64;
-        let base = self.background.unwrap_or(theme.colors.layer2);
-        let bg = base.transparentize(1.0 - self.opacity);
+        // The panel body is OPAQUE, unlike the strip.
+        //
+        // `opacity` is the strip's own setting (0.85 by default) and it exists
+        // so the thin strip blends with the wallpaper. Applying it to the panel
+        // too made the text unreadable: the window behind showed through the
+        // card. `layer2_base` is the opaque layer colour, and the alpha is
+        // forced to 1 so neither the global transparency nor the strip's
+        // opacity can leak into the body.
+        let base = self.background.unwrap_or(theme.colors.layer2_base);
+        let bg = base.with_alpha(1.0);
         let right = px + pw;
         let w = pw * reveal;
         let x = right - w;
@@ -1549,172 +1596,357 @@ impl SideDock {
 
     fn draw_volume(&mut self, cr: &Context, theme: &Theme, x: f64, y: f64, w: f64, alpha: f64) {
         let pad = theme.px(PANEL_PAD);
+        let inner = w - pad * 2.0;
+        let gap = theme.px(8.0);
+        let card_w = (inner - gap) / 2.0;
+        // Same scale as the rest of the popover: a compact button, not a slab.
+        let card_h = theme.px(46.0);
         let mut cy = y;
-        cy = self.draw_slider(
+
+        // Two compact buttons on top: input on the LEFT, output on the RIGHT.
+        // Each one shows the CURRENT device and, when tapped, unfolds the list
+        // of devices to pick another. The list is a combobox, not a permanent
+        // list: that is what keeps the popover minimal.
+        let sink = self
+            .state
+            .sinks
+            .iter()
+            .find(|d| d.default)
+            .cloned()
+            .unwrap_or_default();
+        let source = self
+            .state
+            .sources
+            .iter()
+            .find(|d| d.default)
+            .cloned()
+            .unwrap_or_default();
+
+        self.draw_device_button(
             cr,
             theme,
-            x,
+            x + pad,
             cy,
-            w,
+            card_w,
+            card_h,
             alpha,
-            "Volumen general",
-            self.state.volume,
-            Slider::Volume,
-        );
-        cy += theme.px(4.0);
-        draw_text(
-            cr,
-            "Salida",
-            &theme.fonts.family.main,
-            theme.fonts.size.smallest as f64,
-            pango::Weight::Semibold,
-            theme.colors.on_layer1,
-            alpha * 0.55,
-            x + pad,
-            cy,
-            None,
-            false,
-        );
-        cy += theme.px(16.0);
-        for dev in self.state.sinks.clone() {
-            cy = self.draw_row(
-                cr,
-                theme,
-                x,
-                cy,
-                w,
-                alpha,
-                if dev.default { "speaker" } else { "speaker_notes" },
-                &dev.description,
-                &format!("{}%", (dev.volume * 100.0).round() as i64),
-                dev.default,
-                RowAction::SetSink(dev.name.clone()),
-            );
-        }
-        cy += theme.px(6.0);
-        draw_text(
-            cr,
             "Entrada",
-            &theme.fonts.family.main,
-            theme.fonts.size.smallest as f64,
-            pango::Weight::Semibold,
-            theme.colors.on_layer1,
-            alpha * 0.55,
-            x + pad,
-            cy,
-            None,
-            false,
+            "mic",
+            &short_device_name(&source),
+            self.state.mic_muted,
+            self.open_combo == Some(Combo::Source),
+            RowAction::OpenSourceCombo,
+            RowAction::ToggleMuteSource,
         );
-        cy += theme.px(16.0);
-        for dev in self.state.sources.clone() {
-            cy = self.draw_row(
+        self.draw_device_button(
+            cr,
+            theme,
+            x + pad + card_w + gap,
+            cy,
+            card_w,
+            card_h,
+            alpha,
+            "Salida",
+            "speaker",
+            &short_device_name(&sink),
+            self.state.muted,
+            self.open_combo == Some(Combo::Sink),
+            RowAction::OpenSinkCombo,
+            RowAction::ToggleMuteSink,
+        );
+        cy += card_h + theme.px(8.0);
+
+        // The unfolded device list, right under the buttons. It spans the full
+        // width so the names are readable, and it is only as tall as the
+        // devices it lists.
+        if let Some(combo) = self.open_combo {
+            let (devices, is_sink) = match combo {
+                Combo::Sink => (self.state.sinks.clone(), true),
+                Combo::Source => (self.state.sources.clone(), false),
+            };
+            let row_h = theme.px(ROW_H);
+            let list_h = row_h * devices.len() as f64 + theme.px(6.0);
+            fill_rounded(
                 cr,
-                theme,
-                x,
+                x + pad,
                 cy,
-                w,
-                alpha,
-                if dev.default { "mic" } else { "mic_none" },
-                &dev.description,
-                &format!("{}%", (dev.volume * 100.0).round() as i64),
-                dev.default,
-                RowAction::SetSource(dev.name.clone()),
+                inner,
+                list_h,
+                theme.rounding.normal as f64,
+                theme.colors.layer2.with_alpha(0.7 * alpha as f32),
             );
+            let mut ly = cy + theme.px(3.0);
+            for dev in devices {
+                let selected = dev.default;
+                if selected {
+                    fill_rounded(
+                        cr,
+                        x + pad + theme.px(3.0),
+                        ly,
+                        inner - theme.px(6.0),
+                        row_h,
+                        theme.rounding.small as f64,
+                        theme.colors.primary_container.with_alpha(0.55 * alpha as f32),
+                    );
+                }
+                draw_text(
+                    cr,
+                    &short_device_name(&dev),
+                    &theme.fonts.family.main,
+                    theme.fonts.size.smallest as f64,
+                    if selected {
+                        pango::Weight::Semibold
+                    } else {
+                        pango::Weight::Normal
+                    },
+                    if selected {
+                        theme.colors.on_primary_container
+                    } else {
+                        theme.colors.on_layer1
+                    },
+                    alpha,
+                    x + pad + theme.px(10.0),
+                    ly + theme.px(7.0),
+                    Some(inner - theme.px(20.0)),
+                    true,
+                );
+                self.rows.push(RowHit {
+                    x: x + pad + theme.px(3.0),
+                    y: ly,
+                    w: inner - theme.px(6.0),
+                    h: row_h,
+                    action: if is_sink {
+                        RowAction::SetSink(dev.name.clone())
+                    } else {
+                        RowAction::SetSource(dev.name.clone())
+                    },
+                });
+                ly += row_h;
+            }
+            cy += list_h + theme.px(8.0);
         }
+
         // Per-application volume: only apps with an open stream, which is the
         // only place the value is readable.
-        if !self.state.streams.is_empty() {
-            cy += theme.px(6.0);
+        draw_text(
+            cr,
+            "Aplicaciones",
+            &theme.fonts.family.main,
+            theme.fonts.size.smallest as f64,
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            alpha * 0.55,
+            x + pad,
+            cy,
+            None,
+            false,
+        );
+        cy += theme.px(18.0);
+
+        if self.state.streams.is_empty() {
             draw_text(
                 cr,
-                "Aplicaciones",
+                "Nada reproduciéndose",
                 &theme.fonts.family.main,
                 theme.fonts.size.smallest as f64,
-                pango::Weight::Semibold,
+                pango::Weight::Normal,
                 theme.colors.on_layer1,
-                alpha * 0.55,
+                alpha * 0.4,
                 x + pad,
                 cy,
                 None,
                 false,
             );
-            cy += theme.px(16.0);
-            for s in self.state.streams.clone() {
-                let row_h = theme.px(46.0);
-                let inner = w - pad * 2.0;
-                // App name + mute button on the right.
-                draw_text(
-                    cr,
-                    &s.app,
-                    &theme.fonts.family.main,
-                    theme.fonts.size.small as f64,
-                    pango::Weight::Medium,
-                    theme.colors.on_layer1,
-                    alpha,
-                    x + pad,
-                    cy,
-                    Some(inner - theme.px(60.0)),
-                    true,
-                );
-                let pct = format!("{}%", (s.volume * 100.0).round() as i64);
-                let (tw, _) = measure_text(
-                    &pct,
-                    &theme.fonts.family.numbers,
-                    theme.fonts.size.smallest as f64,
-                    pango::Weight::Medium,
-                );
-                draw_text(
-                    cr,
-                    &pct,
-                    &theme.fonts.family.numbers,
-                    theme.fonts.size.smallest as f64,
-                    pango::Weight::Medium,
-                    theme.colors.on_layer1,
-                    alpha * 0.6,
-                    x + w - pad - tw - theme.px(24.0),
-                    cy + theme.px(2.0),
-                    None,
-                    false,
-                );
-                draw_icon(
-                    cr,
-                    theme,
-                    if s.muted { "volume_off" } else { "volume_up" },
-                    theme.px(14.0),
-                    if s.muted { theme.colors.error } else { theme.colors.on_layer1 },
-                    alpha * 0.8,
-                    x + w - pad - theme.px(8.0),
-                    cy + theme.px(8.0),
-                );
-                self.rows.push(RowHit {
-                    x: x + w - pad - theme.px(20.0),
-                    y: cy - theme.px(2.0),
-                    w: theme.px(20.0),
-                    h: theme.px(20.0),
-                    action: RowAction::MuteStream(s.index),
-                });
-                let bar_y = cy + theme.px(20.0);
-                let bar_h = theme.px(5.0);
-                paint_progress(
-                    cr,
-                    theme,
-                    x + pad,
-                    bar_y,
-                    inner,
-                    bar_h,
-                    bar_h / 2.0,
-                    s.volume.clamp(0.0, 1.0),
-                );
-                self.sliders.push((
-                    x + pad,
-                    bar_y - theme.px(6.0),
-                    inner,
-                    bar_h + theme.px(12.0),
-                    Slider::Stream(s.index),
-                ));
-                cy += row_h;
-            }
+            return;
         }
+
+        let max_rows = self.rows_that_fit(theme, cy, theme.px(46.0));
+        for s in self.state.streams.clone().into_iter().take(max_rows) {
+            let row_h = theme.px(46.0);
+            draw_text(
+                cr,
+                &s.app,
+                &theme.fonts.family.main,
+                theme.fonts.size.small as f64,
+                pango::Weight::Medium,
+                theme.colors.on_layer1,
+                alpha,
+                x + pad,
+                cy,
+                Some(inner - theme.px(60.0)),
+                true,
+            );
+            let pct = format!("{}%", (s.volume * 100.0).round() as i64);
+            let (tw, _) = measure_text(
+                &pct,
+                &theme.fonts.family.numbers,
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Medium,
+            );
+            draw_text(
+                cr,
+                &pct,
+                &theme.fonts.family.numbers,
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Medium,
+                theme.colors.on_layer1,
+                alpha * 0.6,
+                x + w - pad - tw - theme.px(24.0),
+                cy + theme.px(2.0),
+                None,
+                false,
+            );
+            draw_icon(
+                cr,
+                theme,
+                if s.muted { "volume_off" } else { "volume_up" },
+                theme.px(14.0),
+                if s.muted { theme.colors.error } else { theme.colors.on_layer1 },
+                alpha * 0.8,
+                x + w - pad - theme.px(8.0),
+                cy + theme.px(8.0),
+            );
+            self.rows.push(RowHit {
+                x: x + w - pad - theme.px(20.0),
+                y: cy - theme.px(2.0),
+                w: theme.px(20.0),
+                h: theme.px(20.0),
+                action: RowAction::MuteStream(s.index),
+            });
+            let bar_y = cy + theme.px(20.0);
+            let bar_h = theme.px(5.0);
+            paint_progress(
+                cr,
+                theme,
+                x + pad,
+                bar_y,
+                inner,
+                bar_h,
+                bar_h / 2.0,
+                s.volume.clamp(0.0, 1.0),
+            );
+            self.sliders.push((
+                x + pad,
+                bar_y - theme.px(6.0),
+                inner,
+                bar_h + theme.px(12.0),
+                Slider::Stream(s.index),
+            ));
+            cy += row_h;
+        }
+    }
+
+    /// One compact device button: label, the CURRENT device and a mute toggle.
+    /// Tapping the body unfolds the device list (a combobox); the chevron shows
+    /// whether it is open.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_device_button(
+        &mut self,
+        cr: &Context,
+        theme: &Theme,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        alpha: f64,
+        label: &str,
+        icon: &str,
+        device: &str,
+        muted: bool,
+        expanded: bool,
+        open: RowAction,
+        mute: RowAction,
+    ) {
+        let radius = theme.rounding.normal as f64;
+        fill_rounded(
+            cr,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            if expanded {
+                theme.colors.primary_container.with_alpha(0.45 * alpha as f32)
+            } else {
+                theme.colors.layer2.with_alpha(0.55 * alpha as f32)
+            },
+        );
+        let pad = theme.px(8.0);
+        // Label + icon on the first line.
+        draw_icon(
+            cr,
+            theme,
+            icon,
+            theme.px(13.0),
+            theme.colors.on_layer1,
+            alpha * 0.7,
+            x + pad + theme.px(6.0),
+            y + pad + theme.px(6.0),
+        );
+        draw_text(
+            cr,
+            label,
+            &theme.fonts.family.main,
+            theme.fonts.size.smallest as f64,
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            alpha * 0.55,
+            x + pad + theme.px(16.0),
+            y + pad,
+            Some(w - pad * 2.0 - theme.px(34.0)),
+            true,
+        );
+        // Mute toggle in the corner.
+        draw_icon(
+            cr,
+            theme,
+            if muted { "volume_off" } else { "volume_up" },
+            theme.px(13.0),
+            if muted { theme.colors.error } else { theme.colors.on_layer1 },
+            alpha * 0.75,
+            x + w - pad - theme.px(6.0),
+            y + pad + theme.px(6.0),
+        );
+        self.rows.push(RowHit {
+            x: x + w - pad - theme.px(14.0),
+            y: y + pad - theme.px(2.0),
+            w: theme.px(18.0),
+            h: theme.px(18.0),
+            action: mute,
+        });
+        // Current device, ellipsized, with the chevron that shows the list.
+        draw_text(
+            cr,
+            device,
+            &theme.fonts.family.main,
+            theme.fonts.size.smallest as f64,
+            pango::Weight::Medium,
+            theme.colors.on_layer1,
+            alpha,
+            x + pad,
+            y + theme.px(24.0),
+            Some(w - pad * 2.0 - theme.px(16.0)),
+            true,
+        );
+        draw_icon(
+            cr,
+            theme,
+            if expanded { "expand_less" } else { "expand_more" },
+            theme.px(13.0),
+            theme.colors.on_layer1,
+            alpha * 0.6,
+            x + w - pad - theme.px(6.0),
+            y + theme.px(30.0),
+        );
+        // The body of the button unfolds the list. Pushed last so the mute
+        // corner (pushed before) wins the hit test.
+        self.rows.push(RowHit {
+            x,
+            y,
+            w,
+            h,
+            action: open,
+        });
     }
 
     fn draw_microphone(
@@ -2367,6 +2599,31 @@ impl SideDock {
     }
 }
 
+/// A short, readable name for a device card.
+///
+/// `pactl` descriptions are long ("500 Series Chipset Family HD Audio
+/// Headphones") and the card is narrow, so the name is reduced to the part
+/// that identifies the device: the `HiFi__<Name>__sink` segment of the node
+/// name when present, otherwise the last words of the description.
+fn short_device_name(device: &AudioDevice) -> String {
+    if let Some(rest) = device.name.split("HiFi__").nth(1) {
+        if let Some(seg) = rest.split("__").next() {
+            if !seg.is_empty() {
+                return seg.replace('_', " ");
+            }
+        }
+    }
+    // Fall back to the last two words of the description.
+    let words: Vec<&str> = device.description.split_whitespace().collect();
+    if words.len() > 2 {
+        words[words.len() - 2..].join(" ")
+    } else if words.is_empty() {
+        device.name.clone()
+    } else {
+        device.description.clone()
+    }
+}
+
 /// Publish a message on the bus, ignoring failures (the shell may be down).
 fn publish(topic: &str, payload: serde_json::Value) {
     if let Ok(mut client) = maple_ipc::Client::connect_default() {
@@ -2630,6 +2887,32 @@ impl Module for SideDock {
                     .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
                     .cloned()
                 {
+                    // The device buttons unfold a list instead of running an
+                    // action, and picking a device closes it again.
+                    match row.action {
+                        RowAction::OpenSinkCombo => {
+                            self.open_combo = if self.open_combo == Some(Combo::Sink) {
+                                None
+                            } else {
+                                Some(Combo::Sink)
+                            };
+                            return Flow::Resize;
+                        }
+                        RowAction::OpenSourceCombo => {
+                            self.open_combo = if self.open_combo == Some(Combo::Source) {
+                                None
+                            } else {
+                                Some(Combo::Source)
+                            };
+                            return Flow::Resize;
+                        }
+                        RowAction::SetSink(_) | RowAction::SetSource(_) => {
+                            self.fire(row.action);
+                            self.open_combo = None;
+                            return Flow::Resize;
+                        }
+                        _ => {}
+                    }
                     self.fire(row.action);
                     return Flow::Redraw;
                 }
@@ -2721,11 +3004,11 @@ impl SideDock {
         let value = ((x - sx) / sw).clamp(0.0, 1.0);
         match slider {
             Slider::Volume => {
-                maple_providers::audio::set_device_volume("@DEFAULT_AUDIO_SINK@", value);
+                maple_providers::audio::set_device_volume("@DEFAULT_SINK@", value);
                 self.state.volume = value;
             }
             Slider::Mic => {
-                maple_providers::audio::set_source_volume("@DEFAULT_AUDIO_SOURCE@", value);
+                maple_providers::audio::set_source_volume("@DEFAULT_SOURCE@", value);
             }
             Slider::Brightness => {
                 maple_providers::brightness::set_percent((value * 100.0).round() as u8);
