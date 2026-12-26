@@ -126,6 +126,58 @@ impl Notifications {
         if let Ok(text) = serde_json::to_string_pretty(&self.history) {
             let _ = std::fs::write(path, text);
         }
+        self.publish_state();
+    }
+
+    /// Publish the unread count and the recent history on `notifications.state`.
+    ///
+    /// The right dock's bell reads this topic to paint its badge, and the
+    /// notifications popover lists the entries. Nothing published it before:
+    /// the dock subscribed to `notifications.state` and never received a single
+    /// message, so the counter could not work. The history file was the only
+    /// source, and reading it from another process meant re-parsing 42 KB of
+    /// JSON on every frame.
+    fn publish_state(&self) {
+        let unread = self.history.iter().filter(|n| !n.dismissed).count();
+        let recent: Vec<serde_json::Value> = self
+            .history
+            .iter()
+            .rev()
+            .take(40)
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.id,
+                    "app": n.app,
+                    "summary": n.summary,
+                    "body": n.body,
+                    "urgency": n.urgency,
+                    "icon": n.icon,
+                    "timestamp": n.timestamp,
+                    "dismissed": n.dismissed,
+                })
+            })
+            .collect();
+        if let Ok(mut client) = maple_ipc::Client::connect_default() {
+            let _ = client.publish(&maple_ipc::Message::new(
+                "notifications.state",
+                serde_json::json!({ "unread": unread, "items": recent }),
+            ));
+        }
+    }
+
+    /// Mark every entry as read. Called when the notifications popover opens:
+    /// the badge is a "you have something new" hint, not a permanent counter.
+    fn mark_all_read(&mut self) {
+        let mut changed = false;
+        for n in self.history.iter_mut() {
+            if !n.dismissed {
+                n.dismissed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
     }
 
     /// Effective timeout for a notification: its own value, or the configured
@@ -279,7 +331,14 @@ pub fn spec() -> maple_core::Spec {
 }
 
 impl Module for Notifications {
-    fn init(&mut self, _theme: &Theme, _size: SurfaceSize) {}
+    fn init(&mut self, _theme: &Theme, _size: SurfaceSize) {
+        // Publish the state as soon as the module is up. `persist()` is the
+        // only other publisher and it only runs when something changes, so
+        // after a restart the dock's bell had no data until the next
+        // notification arrived and showed "Sin notificaciones" with a full
+        // history on disk.
+        self.publish_state();
+    }
 
     /// Empty stack must not steal clicks from the windows below.
     /// Only the notification cards accept input, never the whole surface.
@@ -645,6 +704,13 @@ impl Module for Notifications {
                     h.dismissed = true;
                 }
                 self.persist();
+                Flow::Redraw
+            }
+            // The dock's bell opened its popover: the badge has been seen, so
+            // the unread count drops to zero and the new state goes back out on
+            // the bus for every other subscriber.
+            ModuleEvent::Bus(msg) if msg.topic == "notifications.mark_read" => {
+                self.mark_all_read();
                 Flow::Redraw
             }
             ModuleEvent::Bus(msg) if msg.topic == "notifications.closed" => {

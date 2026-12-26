@@ -220,6 +220,14 @@ pub enum Flow {
     Idle,
     /// Keep running and redraw the surface.
     Redraw,
+    /// Re-apply the surface geometry (size and exclusive zone) and redraw.
+    ///
+    /// Modules whose surface grows and shrinks at runtime (the right dock
+    /// widening to reveal a popover) return this instead of `Redraw`: the
+    /// layer surface has to be resized with the compositor before the new
+    /// pixels mean anything, and `apply_geometry` is the only place that
+    /// talks to it.
+    Resize,
     /// Exit the module process.
     Exit,
 }
@@ -537,6 +545,13 @@ impl LayerApp {
             // inside the event loop. That is what made the sliders feel like
             // they were lagging behind the cursor.
             Flow::Redraw => self.needs_redraw = true,
+            // Resize first, then paint: the module asked for a new surface
+            // size, and drawing into the old buffer would show the popover
+            // clipped for one frame.
+            Flow::Resize => {
+                self.apply_geometry();
+                self.needs_redraw = true;
+            }
             Flow::Exit => self.exit = true,
         }
     }

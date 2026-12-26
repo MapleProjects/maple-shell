@@ -37,7 +37,6 @@ fn main() -> Result<()> {
         "settings" => run_module("settings"),
         "wifi" => run_module("wifi"),
         "session" => run_module("session"),
-        "sidebar" => run_module("sidebar"),
         "sidedock" => run_module("sidedock"),
         "media" => run_module("media"),
         "polkit" => run_module("polkit"),
@@ -48,7 +47,6 @@ fn main() -> Result<()> {
         "toggle-settings" => toggle_module("settings"),
         "toggle-wifi" => toggle_module("wifi"),
         "toggle-session" => toggle_module("session"),
-        "toggle-sidebar" => toggle_module("sidebar"),
         "toggle-media" => toggle_module("media"),
         "toggle-resources" => toggle_module("resources"),
         "update" => {
@@ -79,8 +77,8 @@ fn print_help() {
         "maple-shell — native Rust shell for Hyprland\n\n\
          USAGE:\n  \
          maple-shell run [module]     run supervisor or a single module\n  \
-         maple-shell bar|dock|notifications|osd|overview|lock|wallpaper|settings|wifi|session|sidebar\n  \
-         maple-shell toggle-settings|toggle-wifi|toggle-session|toggle-sidebar\n  \
+         maple-shell bar|dock|notifications|osd|overview|lock|wallpaper|settings|wifi|session\n  \
+         maple-shell toggle-settings|toggle-wifi|toggle-session\n  \
          maple-shell update check     compare installed components with manifest\n  \
          maple-shell update apply     download + swap changed components\n  \
          maple-shell import           migrate end4-pC/caelestia config\n  \
@@ -140,11 +138,6 @@ fn run_module(name: &str) -> Result<()> {
             Box::new(maple_modules::session::SessionMenu::new()),
             theme,
         ),
-        "sidebar" => LayerApp::run(
-            maple_modules::sidebar::spec(),
-            Box::new(maple_modules::sidebar::Sidebar::new()),
-            theme,
-        ),
         "sidedock" => LayerApp::run(
             maple_modules::sidedock::spec(),
             Box::new(maple_modules::sidedock::SideDock::new()),
@@ -189,7 +182,7 @@ fn run_module(name: &str) -> Result<()> {
 fn is_on_demand(name: &str) -> bool {
     matches!(
         name,
-        "settings" | "wifi" | "session" | "sidebar" | "resources" | "launcher"
+        "settings" | "wifi" | "session" | "resources" | "launcher"
     )
 }
 
@@ -365,7 +358,7 @@ fn run_supervisor() -> Result<()> {
     let exe = std::env::current_exe()?;
     let mut children = Vec::new();
     // Only the always-visible modules stay resident. dock, overview, lock,
-    // wallpaper, settings, wifi, session and sidebar are on-demand: they are
+    // wallpaper, settings, wifi and session are on-demand: they are
     // spawned by their `toggle-*` subcommands so they cost 0 MB while closed.
     let modules: Vec<(&str, bool)> = vec![
         ("bar", cfg.modules.bar.enabled),

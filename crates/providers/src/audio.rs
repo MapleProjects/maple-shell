@@ -233,8 +233,263 @@ pub fn run() {
                 "sink": default_sink().unwrap_or_default(),
             }),
         );
+        // Per-application volume. Published separately from `audio.state`
+        // because it changes on a different rhythm: the sink volume is one
+        // number, the stream list is a subprocess per poll.
+        publish(
+            &mut client,
+            "audio.streams",
+            serde_json::json!({
+                "sinks": sink_list()
+                    .into_iter()
+                    .map(|d| serde_json::json!({
+                        "name": d.name,
+                        "description": d.description,
+                        "default": d.default,
+                        "volume": d.volume,
+                        "muted": d.muted,
+                    }))
+                    .collect::<Vec<_>>(),
+                "sources": source_list()
+                    .into_iter()
+                    .map(|d| serde_json::json!({
+                        "name": d.name,
+                        "description": d.description,
+                        "default": d.default,
+                        "volume": d.volume,
+                        "muted": d.muted,
+                    }))
+                    .collect::<Vec<_>>(),
+                "streams": sink_inputs()
+                    .into_iter()
+                    .map(|s| serde_json::json!({
+                        "index": s.index,
+                        "app": s.app,
+                        "volume": s.volume,
+                        "muted": s.muted,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+        );
         std::thread::sleep(Duration::from_millis(1500));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device and per-application volume
+// ---------------------------------------------------------------------------
+
+/// One output or input device, as the volume popover lists it.
+#[derive(Debug, Clone)]
+pub struct Device {
+    /// PipeWire/PulseAudio node name (`alsa_output.pci-…`).
+    pub name: String,
+    /// Human description (`Headphones`, `HDMI / DisplayPort 1 Output`).
+    pub description: String,
+    /// True for the current default sink/source.
+    pub default: bool,
+    /// Linear volume 0..=1.5.
+    pub volume: f64,
+    pub muted: bool,
+}
+
+/// One playing stream: an application with an open sink-input.
+#[derive(Debug, Clone)]
+pub struct Stream {
+    /// `pactl` sink-input index, needed to change its volume.
+    pub index: u32,
+    /// `application.name` (Roblox, Vivaldi…).
+    pub app: String,
+    /// Linear volume 0..=1.5. This is the per-app value the user set, which is
+    /// what makes Mapleblox sit at 4 % while everything else is at 100 %.
+    pub volume: f64,
+    pub muted: bool,
+}
+
+/// Parse the `Volume:` line of a `pactl list` block into a linear 0..=1.5 value.
+///
+/// `pactl` prints `Volume: front-left: 2796 /   4% / -84.00 dB,   front-right: …`.
+/// The percentage is the one PipeWire actually applies, so it is the value the
+/// user recognises; the raw 0..65536 number is used when present because the
+/// percentage is truncated to an integer and a 4 % stream would read as 4 %
+/// even at 4.9 %.
+fn parse_volume_line(line: &str) -> Option<f64> {
+    // Prefer the raw channel value: `front-left: 2796 / 4% / -84.00 dB`.
+    if let Some(rest) = line.split("front-left:").nth(1) {
+        if let Some(raw) = rest.split('/').next() {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                return Some((v / 65536.0).clamp(0.0, 1.5));
+            }
+        }
+    }
+    // Fallback: the first percentage on the line.
+    let pct = line.split('%').next()?.split_whitespace().last()?;
+    pct.parse::<f64>().ok().map(|p| (p / 100.0).clamp(0.0, 1.5))
+}
+
+/// Split `pactl list <kind>` output into one block per node.
+fn pactl_blocks(kind: &str) -> Vec<String> {
+    let Some(out) = run_cmd(&["pactl", "list", kind]) else {
+        return Vec::new();
+    };
+    out.split("\n\n")
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+/// Field value from a `pactl` block: `Name: foo` -> `foo`.
+fn block_field(block: &str, key: &str) -> Option<String> {
+    block.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix(key)
+            .and_then(|r| r.strip_prefix(':'))
+            .map(|v| v.trim().to_string())
+    })
+}
+
+fn block_volume(block: &str) -> f64 {
+    block
+        .lines()
+        .find(|l| l.trim_start().starts_with("Volume:"))
+        .and_then(parse_volume_line)
+        .unwrap_or(0.0)
+}
+
+fn block_muted(block: &str) -> bool {
+    block
+        .lines()
+        .find(|l| l.trim_start().starts_with("Mute:"))
+        .map(|l| l.contains("yes"))
+        .unwrap_or(false)
+}
+
+/// Every real output device, default first.
+///
+/// `easyeffects_sink` is skipped: it is an internal trampoline of the
+/// EasyEffects graph, never a device the user wants to route to.
+pub fn sink_list() -> Vec<Device> {
+    let default = default_sink();
+    pactl_blocks("sinks")
+        .into_iter()
+        .filter_map(|b| {
+            let name = block_field(&b, "Name")?;
+            if name == "easyeffects_sink" {
+                return None;
+            }
+            let description = block_field(&b, "Description").unwrap_or_else(|| name.clone());
+            Some(Device {
+                default: default.as_deref() == Some(name.as_str()),
+                name,
+                description,
+                volume: block_volume(&b),
+                muted: block_muted(&b),
+            })
+        })
+        .collect()
+}
+
+/// Every real input device, default first. Monitor sources are skipped: they
+/// are the loopback of an output, not a microphone.
+pub fn source_list() -> Vec<Device> {
+    let default = run_cmd(&["pactl", "get-default-source"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    pactl_blocks("sources")
+        .into_iter()
+        .filter_map(|b| {
+            let name = block_field(&b, "Name")?;
+            if name.ends_with(".monitor") {
+                return None;
+            }
+            let description = block_field(&b, "Description").unwrap_or_else(|| name.clone());
+            Some(Device {
+                default: default.as_deref() == Some(name.as_str()),
+                name,
+                description,
+                volume: block_volume(&b),
+                muted: block_muted(&b),
+            })
+        })
+        .collect()
+}
+
+/// Every application currently playing audio.
+///
+/// This is where the per-app volume lives: WirePlumber persists it in
+/// `~/.local/state/wireplumber/stream-properties` and applies it to the
+/// sink-input when the app opens a stream. Mapleblox is stored there at
+/// `channelVolumes [0.042556, 0.042556]`, which is the 4 % the user hears.
+pub fn sink_inputs() -> Vec<Stream> {
+    pactl_blocks("sink-inputs")
+        .into_iter()
+        .filter_map(|b| {
+            let index = block_field(&b, "Sink Input")
+                .or_else(|| block_field(&b, "index"))
+                .and_then(|v| v.trim_start_matches('#').parse::<u32>().ok())?;
+            // `application.name` is the friendly one; fall back to the binary.
+            let app = block_field(&b, "application.name")
+                .map(|s| s.trim_matches('"').to_string())
+                .or_else(|| block_field(&b, "application.process.binary"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Aplicación".to_string());
+            Some(Stream {
+                index,
+                app,
+                volume: block_volume(&b),
+                muted: block_muted(&b),
+            })
+        })
+        .collect()
+}
+
+/// Set one application's volume. `index` is the sink-input id.
+pub fn set_stream_volume(index: u32, volume: f64) {
+    let pct = (volume.clamp(0.0, 1.5) * 100.0).round();
+    let _ = Command::new("pactl")
+        .args(["set-sink-input-volume", &index.to_string(), &format!("{pct}%")])
+        .output();
+}
+
+pub fn toggle_stream_mute(index: u32) {
+    let _ = Command::new("pactl")
+        .args(["set-sink-input-mute", &index.to_string(), "toggle"])
+        .output();
+}
+
+/// Switch the default output and move every playing stream to it.
+pub fn set_default_sink(name: &str) {
+    let _ = Command::new("pactl").args(["set-default-sink", name]).output();
+    // Changing the default only affects NEW streams; anything already playing
+    // would keep going to the old device.
+    if let Some(out) = run_cmd(&["pactl", "list", "sink-inputs", "short"]) {
+        for line in out.lines() {
+            if let Some(id) = line.split('\t').next() {
+                let _ = Command::new("pactl")
+                    .args(["move-sink-input", id, name])
+                    .output();
+            }
+        }
+    }
+}
+
+pub fn set_default_source(name: &str) {
+    let _ = Command::new("pactl").args(["set-default-source", name]).output();
+}
+
+/// Set the volume of a specific sink or source by node name.
+pub fn set_device_volume(name: &str, volume: f64) {
+    let pct = (volume.clamp(0.0, 1.5) * 100.0).round();
+    let _ = Command::new("pactl")
+        .args(["set-sink-volume", name, &format!("{pct}%")])
+        .output();
+}
+
+pub fn set_source_volume(name: &str, volume: f64) {
+    let pct = (volume.clamp(0.0, 1.5) * 100.0).round();
+    let _ = Command::new("pactl")
+        .args(["set-source-volume", name, &format!("{pct}%")])
+        .output();
 }
 
 #[cfg(test)]

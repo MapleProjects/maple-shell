@@ -87,7 +87,7 @@ impl ScreenCorners {
     fn fire(&self, corner: Corner) {
         let msg = match corner {
             Corner::TopLeft => "overview.toggle",
-            Corner::TopRight => "sidebar.toggle",
+            Corner::TopRight => "sidedock.toggle",
             Corner::BottomLeft => "session.toggle",
             Corner::BottomRight => "settings.toggle",
         };

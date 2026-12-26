@@ -24,13 +24,16 @@
 //! Every color, radius, size and font comes from the shared [`Theme`].
 
 use maple_core::render::{
-    draw_icon, draw_text, fill_rounded, measure_text, paint_circular_outline,
-    paint_circular_progress, stroke_rounded, };
+    draw_icon, draw_text, fill_rounded, fill_rounded_corners, measure_text,
+    paint_circular_outline, paint_circular_progress, paint_divider, paint_shadow,
+    stroke_rounded, };
 use maple_core::{Flow, InputRegion, Module, ModuleEvent, SurfaceSize};
 use maple_theme::Theme;
 use pangocairo::cairo::Context;
 use pangocairo::pango;
 use std::time::Duration;
+
+use crate::calendar::{days_in_month, shift_month, today_ymd, weekday_of_first};
 
 /// Static surface description: left edge, full height, 46px wide.
 pub fn spec() -> maple_core::Spec {
@@ -174,10 +177,46 @@ pub struct Bar {
     /// True while the resources popup was opened by hovering (so leaving the
     /// zone closes it again). A click-opened popup stays until clicked again.
     resources_opened_by_hover: bool,
+    /// Clickable clock rect recorded during draw. The calendar popover grows
+    /// out of it, to the right of the bar.
+    clock_hit: Option<(f64, f64, f64, f64)>,
+    /// The calendar popover is open.
+    calendar_open: bool,
+    /// Reveal progress 0..1 of the calendar popover.
+    calendar_reveal: maple_core::anim::Anim,
+    /// Month shown in the calendar, as (year, month). `None` = today's month.
+    calendar_month: Option<(i64, i64)>,
+    /// Timezone list, loaded the first time the popover opens.
+    timezones: Vec<String>,
+    /// Scroll offset inside the timezone list.
+    tz_scroll: f64,
+    /// Rows of the calendar popover: (x, y, w, h, action).
+    calendar_rows: Vec<(f64, f64, f64, f64, CalendarAction)>,
+    /// Current timezone name, for the header.
+    timezone: String,
 }
 
 /// Base index for status-icon hover tracking.
 const STATUS_HIT_BASE: usize = 10_000;
+
+/// Sentinel hover index for the clock.
+const CLOCK_HIT: usize = 9997;
+
+/// Design width of the calendar popover, added to the bar while it is open.
+const CALENDAR_W: f64 = 300.0;
+
+/// What clicking a row of the calendar popover does.
+#[derive(Debug, Clone, PartialEq)]
+enum CalendarAction {
+    /// Show the previous month.
+    PrevMonth,
+    /// Show the next month.
+    NextMonth,
+    /// Back to the current month.
+    Today,
+    /// Set the system timezone.
+    SetTimezone(String),
+}
 
 /// Sentinel hover index for the resource ring.
 const RESOURCES_HIT: usize = 9998;
@@ -245,7 +284,7 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false, clock_hit: None, calendar_open: false, calendar_reveal: maple_core::anim::Anim::new(0.0), calendar_month: None, timezones: Vec::new(), tz_scroll: 0.0, calendar_rows: Vec::new(), timezone: String::new() }
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -342,6 +381,104 @@ impl Bar {
         }
         dirty
     }
+
+    /// Open or close the calendar popover.
+    fn toggle_calendar(&mut self) {
+        if self.calendar_open {
+            self.calendar_open = false;
+            self.calendar_reveal
+                .to(0.0, self.config_animation_exit_ms());
+            self.calendar_rows.clear();
+            self.tz_scroll = 0.0;
+            return;
+        }
+        self.calendar_open = true;
+        self.calendar_month = None;
+        self.calendar_reveal.snap(0.0);
+        self.calendar_reveal.to(1.0, self.config_animation_enter_ms());
+        self.tz_scroll = 0.0;
+        // The timezone list forks `timedatectl` and is 598 lines long, so it is
+        // read once, the first time the popover opens.
+        if self.timezones.is_empty() {
+            self.timezones = load_timezones();
+        }
+        if self.timezone.is_empty() {
+            self.timezone = current_timezone();
+        }
+    }
+
+    /// Enter duration for the popover, from the theme.
+    fn config_animation_enter_ms(&self) -> u32 {
+        maple_config::Config::load()
+            .map(|c| c.theme().animation.element_move_enter_duration)
+            .unwrap_or(400)
+    }
+
+    /// Exit duration for the popover, from the theme.
+    fn config_animation_exit_ms(&self) -> u32 {
+        maple_config::Config::load()
+            .map(|c| c.theme().animation.element_move_exit_duration)
+            .unwrap_or(200)
+    }
+
+    /// Run one row action of the calendar popover.
+    fn fire_calendar(&mut self, action: CalendarAction) {
+        match action {
+            CalendarAction::PrevMonth => {
+                let (y, m) = self.calendar_month.unwrap_or_else(|| {
+                    let (ty, tm, _) = today_ymd();
+                    (ty, tm)
+                });
+                self.calendar_month = Some(shift_month(y, m, -1));
+            }
+            CalendarAction::NextMonth => {
+                let (y, m) = self.calendar_month.unwrap_or_else(|| {
+                    let (ty, tm, _) = today_ymd();
+                    (ty, tm)
+                });
+                self.calendar_month = Some(shift_month(y, m, 1));
+            }
+            CalendarAction::Today => {
+                self.calendar_month = None;
+            }
+            CalendarAction::SetTimezone(tz) => {
+                // Needs root: pkexec raises the polkit dialog the shell already
+                // provides an agent for.
+                let _ = std::process::Command::new("pkexec")
+                    .args(["timedatectl", "set-timezone", &tz])
+                    .spawn();
+                self.timezone = tz;
+            }
+        }
+    }
+}
+
+/// Every timezone the system knows, for the calendar popover.
+fn load_timezones() -> Vec<String> {
+    std::process::Command::new("timedatectl")
+        .arg("list-timezones")
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The current system timezone name.
+fn current_timezone() -> String {
+    std::process::Command::new("timedatectl")
+        .arg("show")
+        .arg("--property=Timezone")
+        .arg("--value")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 impl Module for Bar {
@@ -363,22 +500,49 @@ impl Module for Bar {
         theme: &Theme,
         output: &str,
     ) -> Option<(Option<u32>, Option<u32>, i32)> {
-        let width = theme.pxi(theme.sizes.vertical_bar_width as f64);
+        let bar_w = theme.pxi(theme.sizes.vertical_bar_width as f64);
         let hidden = self.hidden_on(output);
-        let zone = if hidden { 0 } else { width as i32 };
+        let zone = if hidden { 0 } else { bar_w as i32 };
+        // While the calendar popover is open the surface widens to the right so
+        // the card has room. The exclusive zone stays at the bar width: the
+        // popover floats over windows, it must not push them.
+        let width = if self.calendar_open {
+            bar_w + theme.pxi(CALENDAR_W)
+        } else {
+            bar_w
+        };
         Some((Some(width), None, zone))
     }
 
     /// While a fullscreen window is focused the bar is click-through, so the
     /// pointer never gets stuck on the left edge during a game.
-    fn input_region(&self, _theme: &Theme, size: SurfaceSize) -> InputRegion {
+    fn input_region(&self, theme: &Theme, size: SurfaceSize) -> InputRegion {
         // Hidden during fullscreen: no input either, so the game gets every
         // click on the left edge.
         if self.hidden_on(size.output_name()) {
-            InputRegion::Empty
-        } else {
-            InputRegion::Full
+            return InputRegion::Empty;
         }
+        // While the calendar popover is open the surface is wider than the bar.
+        // Only the bar's column and the popover's card accept input: the empty
+        // area around the card must stay click-through, or the widened surface
+        // would swallow every click on the desktop next to the bar.
+        if self.calendar_open {
+            let bar_w = theme.px(theme.sizes.vertical_bar_width as f64) as i32;
+            let h = size.height as i32;
+            let mut rects = vec![(0, 0, bar_w, h)];
+            if let Some((_, clock_y, _, clock_h)) = self.clock_hit {
+                let panel_h = theme.px(430.0).min(size.height as f64 - theme.px(16.0));
+                let mut py = clock_y + clock_h / 2.0 - panel_h / 2.0;
+                py = py.clamp(
+                    theme.px(8.0),
+                    (size.height as f64 - panel_h - theme.px(8.0)).max(theme.px(8.0)),
+                );
+                let panel_w = (size.width as f64 - bar_w as f64).max(theme.px(120.0));
+                rects.push((bar_w, py as i32, panel_w as i32, panel_h as i32));
+            }
+            return InputRegion::Rects(rects);
+        }
+        InputRegion::Full
     }
 
     fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
@@ -422,8 +586,13 @@ impl Module for Bar {
         // Scope the theme to this component: the per-component scale
         // slider multiplies every `theme.px()` call below.
         let theme = &theme.for_component("bar");
-        let w = size.width as f64;
         let h = size.height as f64;
+        // The bar's own width, NOT the surface width: while the calendar
+        // popover is open the surface is wider, and every bar element (the
+        // background, the centred clock, the icons) must stay inside the bar's
+        // column. Using the surface width shifted the whole bar to the middle
+        // of the widened surface.
+        let w = theme.px(theme.sizes.vertical_bar_width as f64);
         let cx = w / 2.0;
 
         // Transparent over the wallpaper (end4-pC: showBackground=false).
@@ -818,6 +987,32 @@ impl Module for Bar {
         let time_size = theme.fonts.size.large as f64;
         let clock_block_h = time_size * 2.0 + theme.px(18.0);
         let mut cy = (h - clock_block_h) / 2.0;
+        let clock_top = cy;
+
+        // Highlight the clock block BEFORE painting the digits: painting it
+        // afterwards covered the time with a solid pill.
+        let clock_hl_h = clock_block_h + theme.px(8.0);
+        if self.calendar_open {
+            fill_rounded(
+                cr,
+                theme.px(2.0),
+                clock_top - theme.px(4.0),
+                w - theme.px(4.0),
+                clock_hl_h,
+                theme.rounding.normal as f64,
+                theme.colors.primary_container.with_alpha(0.5),
+            );
+        } else if self.hovered == Some(CLOCK_HIT) {
+            fill_rounded(
+                cr,
+                theme.px(2.0),
+                clock_top - theme.px(4.0),
+                w - theme.px(4.0),
+                clock_hl_h,
+                theme.rounding.normal as f64,
+                theme.colors.layer2_hover,
+            );
+        }
 
         let (hw, hh) = measure_text(&self.state.clock_hour, &theme.fonts.family.numbers, time_size, pango::Weight::Normal);
         draw_text(
@@ -866,6 +1061,17 @@ impl Module for Bar {
             );
             let _ = dh;
         }
+
+        // The clock is a click target: the calendar popover grows out of it, to
+        // the right of the bar. The rect covers the whole time block plus the
+        // date, so the hit area matches what the user sees as "the clock".
+        let clock_bottom = cy + smallest + theme.px(4.0);
+        self.clock_hit = Some((
+            0.0,
+            clock_top - theme.px(4.0),
+            w,
+            (clock_bottom - clock_top) + theme.px(8.0),
+        ));
 
         // Launcher button: opens maple-launcher through its Unix socket.
         // Anchored to the BOTTOM of the bar (the user asked for the bottom-left
@@ -1164,9 +1370,328 @@ impl Module for Bar {
             }
         }
 
+        // ---- Calendar popover ----
+        //
+        // Painted last so it floats over the strip. The bar is a narrow vertical
+        // surface anchored to the left edge, so the popover grows to the RIGHT
+        // of the clock, out of the bar.
+        self.draw_calendar_popover(cr, theme, size);
     }
 
-    fn event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
+    fn event(&mut self, ev: ModuleEvent, theme: &Theme) -> Flow {
+        self.handle_event(ev, theme)
+    }
+}
+
+impl Bar {
+    /// The calendar popover: month grid plus the timezone list.
+    ///
+    /// It grows out of the clock to the right of the bar. The bar's surface is
+    /// only as wide as the bar itself, so the popover is painted INSIDE it and
+    /// clipped: that is why the bar's surface width grows while it is open (see
+    /// `surface_size`).
+    fn draw_calendar_popover(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        self.calendar_rows.clear();
+        if !self.calendar_open {
+            return;
+        }
+        let reveal = self.calendar_reveal.value_f64();
+        if reveal <= 0.001 {
+            return;
+        }
+        let Some((_, clock_y, _, clock_h)) = self.clock_hit else { return };
+        let w = size.width as f64;
+        let h = size.height as f64;
+
+        let pad = theme.px(12.0);
+        // The popover is the SAME body as the bar, growing out of the clock to
+        // the right: no gap, no border, no shadow, and the bar's own background
+        // colour. Its width is animated, anchored at the bar's right edge, so it
+        // unfolds from the clock instead of sliding in from nowhere.
+        let bar_w = theme.px(theme.sizes.vertical_bar_width as f64);
+        let full_w = (w - bar_w).max(theme.px(120.0));
+        let panel_w = full_w * reveal;
+        let panel_h = theme.px(430.0).min(h - theme.px(16.0));
+        // Anchor the top edge to the clock, then clamp inside the surface.
+        let mut py = clock_y + clock_h / 2.0 - panel_h / 2.0;
+        py = py.clamp(theme.px(8.0), (h - panel_h - theme.px(8.0)).max(theme.px(8.0)));
+        let x = bar_w;
+        let radius = theme.rounding.large as f64;
+        let bg = if self.config.show_background {
+            if self.config.follow_frame_color {
+                theme.colors.by_name(&self.config.frame_color)
+            } else {
+                theme.surface_for("bar", 0)
+            }
+        } else {
+            theme.surface_for("bar", 2)
+        };
+        // Rounded only on the RIGHT corners: the left side merges into the bar.
+        fill_rounded_corners(cr, x, py, panel_w, panel_h, 0.0, radius, radius, 0.0, bg);
+
+        cr.save().ok();
+        cr.rectangle(x, py, panel_w, panel_h);
+        cr.clip();
+
+        let (year, month) = self
+            .calendar_month
+            .unwrap_or_else(|| {
+                let (y, m, _) = today_ymd();
+                (y, m)
+            });
+        let month_names = [
+            "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+            "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+        ];
+        let title = format!("{} {}", month_names[(month - 1) as usize], year);
+        let mut cy = py + pad;
+
+        // Header: month title, with prev/next arrows.
+        draw_text(
+            cr,
+            &title,
+            &theme.fonts.family.title,
+            theme.fonts.size.small as f64,
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            reveal,
+            x + pad,
+            cy,
+            Some(panel_w - pad * 2.0 - theme.px(56.0)),
+            true,
+        );
+        let arrow_y = cy + theme.px(8.0);
+        let arrow_r = theme.px(12.0);
+        let next_x = x + panel_w - pad - arrow_r;
+        let prev_x = next_x - arrow_r * 2.0 - theme.px(4.0);
+        for (ax, icon, action) in [
+            (prev_x, "chevron_left", CalendarAction::PrevMonth),
+            (next_x, "chevron_right", CalendarAction::NextMonth),
+        ] {
+            draw_icon(
+                cr,
+                theme,
+                icon,
+                theme.px(16.0),
+                theme.colors.on_layer1,
+                reveal * 0.8,
+                ax,
+                arrow_y,
+            );
+            self.calendar_rows.push((
+                ax - arrow_r,
+                arrow_y - arrow_r,
+                arrow_r * 2.0,
+                arrow_r * 2.0,
+                action,
+            ));
+        }
+        cy += theme.px(26.0);
+
+        // Weekday header, Monday first.
+        let days = ["L", "M", "X", "J", "V", "S", "D"];
+        let grid_w = panel_w - pad * 2.0;
+        let cell_w = grid_w / 7.0;
+        for (i, d) in days.iter().enumerate() {
+            let (dw, _) = measure_text(
+                d,
+                &theme.fonts.family.main,
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Semibold,
+            );
+            draw_text(
+                cr,
+                d,
+                &theme.fonts.family.main,
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Semibold,
+                theme.colors.on_layer1,
+                reveal * 0.5,
+                x + pad + i as f64 * cell_w + (cell_w - dw) / 2.0,
+                cy,
+                None,
+                false,
+            );
+        }
+        cy += theme.px(16.0);
+
+        // Day grid. `weekday_of_first` returns 0 for Monday.
+        let first = weekday_of_first(year, month);
+        let total = days_in_month(year, month);
+        let (ty, tm, td) = today_ymd();
+        let cell_h = theme.px(26.0);
+        let mut col = first;
+        let mut row = 0usize;
+        for day in 1..=total {
+            let dx = x + pad + col as f64 * cell_w;
+            let dy = cy + row as f64 * cell_h;
+            let is_today = year == ty && month == tm && day == td;
+            if is_today {
+                fill_rounded(
+                    cr,
+                    dx + cell_w / 2.0 - theme.px(11.0),
+                    dy + cell_h / 2.0 - theme.px(11.0),
+                    theme.px(22.0),
+                    theme.px(22.0),
+                    theme.px(11.0),
+                    theme.colors.primary,
+                );
+            }
+            let label = day.to_string();
+            let (lw, lh) = measure_text(
+                &label,
+                &theme.fonts.family.numbers,
+                theme.fonts.size.smallest as f64,
+                if is_today {
+                    pango::Weight::Bold
+                } else {
+                    pango::Weight::Normal
+                },
+            );
+            draw_text(
+                cr,
+                &label,
+                &theme.fonts.family.numbers,
+                theme.fonts.size.smallest as f64,
+                if is_today {
+                    pango::Weight::Bold
+                } else {
+                    pango::Weight::Normal
+                },
+                if is_today {
+                    theme.colors.on_primary
+                } else {
+                    theme.colors.on_layer1
+                },
+                reveal,
+                dx + (cell_w - lw) / 2.0,
+                dy + (cell_h - lh) / 2.0,
+                None,
+                false,
+            );
+            col += 1;
+            if col >= 7 {
+                col = 0;
+                row += 1;
+            }
+        }
+        cy += (row as f64 + 1.0) * cell_h + theme.px(8.0);
+
+        // "Today" button, to come back after browsing other months.
+        if self.calendar_month.is_some() {
+            let btn_w = theme.px(70.0);
+            let btn_h = theme.px(24.0);
+            fill_rounded(
+                cr,
+                x + pad,
+                cy,
+                btn_w,
+                btn_h,
+                btn_h / 2.0,
+                theme.colors.primary_container,
+            );
+            draw_text(
+                cr,
+                "Hoy",
+                &theme.fonts.family.main,
+                theme.fonts.size.smallest as f64,
+                pango::Weight::Medium,
+                theme.colors.on_primary_container,
+                reveal,
+                x + pad + theme.px(20.0),
+                cy + theme.px(4.0),
+                None,
+                false,
+            );
+            self.calendar_rows.push((
+                x + pad,
+                cy,
+                btn_w,
+                btn_h,
+                CalendarAction::Today,
+            ));
+            cy += btn_h + theme.px(8.0);
+        }
+
+        // Timezone section.
+        paint_divider(cr, theme, x + pad, cy, grid_w, theme.px(1.0));
+        cy += theme.px(8.0);
+        let tz_label = if self.timezone.is_empty() {
+            "Zona horaria".to_string()
+        } else {
+            format!("Zona horaria · {}", self.timezone)
+        };
+        draw_text(
+            cr,
+            &tz_label,
+            &theme.fonts.family.main,
+            theme.fonts.size.smallest as f64,
+            pango::Weight::Semibold,
+            theme.colors.on_layer1,
+            reveal * 0.7,
+            x + pad,
+            cy,
+            Some(grid_w),
+            true,
+        );
+        cy += theme.px(16.0);
+
+        // The list is long (598 zones), so only the rows that fit are painted,
+        // starting at the scroll offset.
+        let row_h = theme.px(24.0);
+        let available = (py + panel_h - pad - cy).max(0.0);
+        let visible = (available / row_h).floor() as usize;
+        let start = (self.tz_scroll / row_h).floor() as usize;
+        for (i, tz) in self.timezones.iter().skip(start).take(visible).enumerate() {
+            let ry = cy + i as f64 * row_h;
+            let selected = *tz == self.timezone;
+            if selected {
+                fill_rounded(
+                    cr,
+                    x + pad,
+                    ry,
+                    grid_w,
+                    row_h,
+                    theme.rounding.small as f64,
+                    theme.colors.primary_container.with_alpha(0.5),
+                );
+            }
+            draw_text(
+                cr,
+                tz,
+                &theme.fonts.family.main,
+                theme.fonts.size.smallest as f64,
+                if selected {
+                    pango::Weight::Semibold
+                } else {
+                    pango::Weight::Normal
+                },
+                if selected {
+                    theme.colors.on_primary_container
+                } else {
+                    theme.colors.on_layer1
+                },
+                reveal * if selected { 1.0 } else { 0.8 },
+                x + pad + theme.px(4.0),
+                ry + theme.px(4.0),
+                Some(grid_w - theme.px(8.0)),
+                true,
+            );
+            self.calendar_rows.push((
+                x + pad,
+                ry,
+                grid_w,
+                row_h,
+                CalendarAction::SetTimezone(tz.clone()),
+            ));
+        }
+
+        cr.restore().ok();
+    }
+}
+
+impl Bar {
+    fn handle_event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::Tick => {
                 // Clock only changes once a minute; only touch it then.
@@ -1186,6 +1711,10 @@ impl Module for Bar {
                 if self.animate(dt) {
                     dirty = true;
                 }
+                // The calendar popover's reveal is driven by the same engine.
+                if self.calendar_reveal.advance(dt) {
+                    dirty = true;
+                }
                 // Hover dwell on the resource zone: open the popup after a
                 // short delay so merely passing over the bar does not flash it.
                 if let Some(since) = self.resources_hover_since {
@@ -1197,6 +1726,11 @@ impl Module for Bar {
                     }
                 }
                 if dirty {
+                    // While the calendar is animating the surface width follows
+                    // the reveal, so the compositor has to resize.
+                    if self.calendar_open && self.calendar_reveal.is_running() {
+                        return Flow::Resize;
+                    }
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -1390,6 +1924,28 @@ impl Module for Bar {
                 _ => Flow::Idle,
             },
             ModuleEvent::PointerPress(1, x, y) => {
+                // Calendar popover rows come first: while it is open it sits on
+                // top of everything else in the surface.
+                if self.calendar_open {
+                    if let Some((_, _, _, _, action)) = self
+                        .calendar_rows
+                        .iter()
+                        .find(|(rx, ry, rw, rh, _)| {
+                            x >= *rx && x <= rx + rw && y >= *ry && y <= ry + rh
+                        })
+                        .cloned()
+                    {
+                        self.fire_calendar(action);
+                        return Flow::Redraw;
+                    }
+                }
+                // Clock: toggle the calendar popover.
+                if let Some((hx, hy, hw, hh)) = self.clock_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        self.toggle_calendar();
+                        return Flow::Resize;
+                    }
+                }
                 // Tray icon inside the open overflow box: activate the app.
                 if let Some((_, _, _, _, service, path)) = self
                     .tray_box_hits
@@ -1466,6 +2022,16 @@ impl Module for Bar {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
+                // Clock hover: the whole time block highlights.
+                if let Some((hx, hy, hw, hh)) = self.clock_hit {
+                    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+                        if self.hovered != Some(CLOCK_HIT) {
+                            self.hovered = Some(CLOCK_HIT);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
                 if let Some((hx, hy, hw, hh)) = self.launcher_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
                         if self.hovered != Some(LAUNCHER_HIT) {
@@ -1963,3 +2529,4 @@ mod tests {
         assert!(ly >= 0.0 && ly + lh <= 1080.0, "launcher out of bounds: y={ly} h={lh}");
     }
 }
+

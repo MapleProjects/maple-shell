@@ -3300,14 +3300,13 @@ impl Settings {
 
         // --- Iconos del dock derecho ---
         cy = self.draw_section_title(cr, theme, x, cy, w, "Dock derecho");
-        let dock_items = [
-            ("wifi", "Wi-Fi"),
-            ("ethernet", "Ethernet"),
-            ("bluetooth", "Bluetooth"),
-            ("volume", "Volumen"),
-            ("settings", "Ajustes"),
-            ("power", "Apagar"),
-        ];
+        // Every item the dock knows, in the order `Item::ALL` declares. The
+        // list is generated from the enum so adding a variant cannot leave it
+        // out of Ajustes.
+        let dock_items: Vec<(&str, &str)> = crate::sidedock::Item::ALL
+            .iter()
+            .map(|i| (i.as_str(), i.label()))
+            .collect();
         for (id, label) in dock_items {
             let on = self.config.modules.sidedock.items.iter().any(|i| i == id);
             cy = self.draw_toggle(

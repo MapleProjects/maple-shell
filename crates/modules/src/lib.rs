@@ -7,6 +7,7 @@
 
 pub mod bar;
 pub mod bgcache;
+pub mod calendar;
 pub mod polkit;
 pub mod resources;
 pub mod corners;
@@ -24,7 +25,6 @@ pub mod overview;
 pub mod pam;
 pub mod session;
 pub mod settings;
-pub mod sidebar;
 pub mod sidedock;
 pub mod wallpaper;
 pub mod wifi;
