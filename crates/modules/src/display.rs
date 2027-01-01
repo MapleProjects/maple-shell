@@ -315,6 +315,60 @@ pub fn logical_width(m: &Monitor) -> i32 {
     logical_size(m).0
 }
 
+/// Position to use when an output is switched back on.
+///
+/// A disabled output reports `-1,-1` (some drivers report `0x0`). Reusing that
+/// value puts the output exactly on top of the primary one, which looks like a
+/// broken mirror: the pointer moves on both screens but each one keeps showing
+/// its own content, and nothing appears on the side the user drags towards.
+/// That is the bug this function exists to prevent.
+///
+/// A position the user already chose is kept as long as it does not sit on top
+/// of another enabled output; otherwise the output is appended to the right of
+/// the rightmost one, which is the extended layout.
+pub fn position_for_enable(monitors: &[Monitor], index: usize) -> (i32, i32) {
+    let Some(target) = monitors.get(index) else {
+        return (0, 0);
+    };
+    let others: Vec<&Monitor> = monitors
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| *i != index && m.enabled && !m.disabled)
+        .map(|(_, m)| m)
+        .collect();
+    if others.is_empty() {
+        // Nothing else is on: this output owns the origin.
+        return (0, 0);
+    }
+    if target.x >= 0
+        && target.y >= 0
+        && !others.iter().any(|other| rectangles_overlap(target, other))
+    {
+        return (target.x, target.y);
+    }
+    let right = others
+        .iter()
+        .map(|other| other.x + logical_width(other))
+        .max()
+        .unwrap_or(0);
+    (right.max(0), 0)
+}
+
+/// Build the snapshot for switching an output on, placed so it never overlaps.
+///
+/// The panel used to flip `enabled`/`disabled` and commit the raw snapshot, so
+/// the `-1,-1` of a disabled output was clamped to `0x0` and the output landed
+/// on top of the primary one. Every enable now goes through here.
+pub fn enable_monitor(monitors: &[Monitor], index: usize) -> Option<Monitor> {
+    let mut monitor = monitors.get(index)?.clone();
+    let (x, y) = position_for_enable(monitors, index);
+    monitor.enabled = true;
+    monitor.disabled = false;
+    monitor.x = x;
+    monitor.y = y;
+    Some(monitor)
+}
+
 /// Return a usable mode for an output that is currently disabled.
 ///
 /// Disabled outputs can report 0x0 and no current refresh rate. Reusing those
@@ -335,6 +389,10 @@ pub fn monitor_lua(m: &Monitor) -> Result<String, String> {
     } else {
         let (width, height, refresh) = mode_for_enable(m)
             .ok_or_else(|| format!("{} no tiene un modo de vídeo disponible", m.name))?;
+        // Hyprland rejects a negative position, so it is clamped here. Callers
+        // that switch an output on must supply a real position first
+        // (`enable_monitor`); clamping `-1` to `0` would stack the output on
+        // top of the primary one and look like a broken mirror.
         let enabled = Monitor {
             width,
             height,
@@ -489,6 +547,9 @@ fn render_block(m: &Monitor, existing: &str) -> String {
 
     let (width, height, refresh) =
         mode_for_enable(m).unwrap_or((m.width, m.height, m.refresh));
+    // Same clamp as `monitor_lua`: a negative position is invalid for
+    // Hyprland, but the caller is responsible for placing a re-enabled output
+    // beside the others instead of letting it fall back to the origin.
     let enabled = Monitor {
         width,
         height,
@@ -760,6 +821,83 @@ mod tests {
         assert!(out.contains("position = \"0x0\""), "valid position missing: {out}");
         assert!(out.contains("bitdepth = 10"), "HDR bitdepth lost: {out}");
         assert!(out.contains("cm = \"hdr\""), "HDR colorspace lost: {out}");
+    }
+
+    #[test]
+    fn re_enabling_an_output_places_it_beside_the_primary_instead_of_on_top() {
+        // The regression: a disabled output reports -1,-1. Clamping that to 0x0
+        // stacked it on the primary screen, so the pointer moved on both
+        // displays while each one kept its own content (a broken mirror).
+        let mut monitors = presentation_monitors();
+        monitors[1].x = -1;
+        monitors[1].y = -1;
+        monitors[1].enabled = false;
+        monitors[1].disabled = true;
+
+        let enabled = enable_monitor(&monitors, 1).expect("output must be re-enabled");
+        assert_eq!((enabled.x, enabled.y), (1920, 0), "output stacked on the primary");
+        assert!(enabled.enabled && !enabled.disabled);
+        assert_eq!(presentation_mode(&[monitors[0].clone(), enabled.clone()], 0), PresentationMode::Extend);
+        assert!(monitor_lua(&enabled).unwrap().contains("position = \"1920x0\""));
+    }
+
+    #[test]
+    fn re_enabling_keeps_a_position_the_user_already_chose() {
+        let mut monitors = presentation_monitors();
+        monitors[1].x = 1920;
+        monitors[1].y = 0;
+        monitors[1].enabled = false;
+        monitors[1].disabled = true;
+        let enabled = enable_monitor(&monitors, 1).unwrap();
+        assert_eq!((enabled.x, enabled.y), (1920, 0));
+    }
+
+    #[test]
+    fn re_enabling_appends_to_the_right_of_every_enabled_output() {
+        let mut monitors = presentation_monitors();
+        monitors[1].x = 1920;
+        monitors.push(Monitor {
+            name: "DP-1".into(),
+            width: 1280,
+            height: 720,
+            refresh: 60.0,
+            x: 3840,
+            y: 0,
+            scale: 1.0,
+            enabled: true,
+            ..Default::default()
+        });
+        // A third output switched on must land after the rightmost one.
+        let mut extra = Monitor {
+            name: "DP-2".into(),
+            width: 1920,
+            height: 1080,
+            refresh: 60.0,
+            x: -1,
+            y: -1,
+            scale: 1.0,
+            enabled: false,
+            disabled: true,
+            ..Default::default()
+        };
+        monitors.push(extra.clone());
+        extra = enable_monitor(&monitors, 3).unwrap();
+        assert_eq!(extra.x, 5120, "must sit after the rightmost output");
+        assert_eq!(extra.y, 0);
+    }
+
+    #[test]
+    fn enabling_the_only_output_keeps_the_origin() {
+        // A single connected output owns the origin even if its stale snapshot
+        // still carries the -1,-1 of a disabled output.
+        let mut monitors = presentation_monitors();
+        monitors.truncate(1);
+        monitors[0].x = -1;
+        monitors[0].y = -1;
+        monitors[0].enabled = false;
+        monitors[0].disabled = true;
+        let enabled = enable_monitor(&monitors, 0).unwrap();
+        assert_eq!((enabled.x, enabled.y), (0, 0));
     }
 
     #[test]

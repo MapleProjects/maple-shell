@@ -107,6 +107,9 @@ pub struct WorkspacesConfig {
 impl Default for WorkspacesConfig {
     fn default() -> Self {
         WorkspacesConfig {
+            // Slots visible at once. The bar pages through the workspaces in
+            // blocks of this size (1-5, then 6-10), so this is the PAGE size,
+            // not the total number of workspaces.
             shown: 5,
             per_monitor: true,
             show_unoccupied: true,

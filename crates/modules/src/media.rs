@@ -406,7 +406,9 @@ impl Module for MediaControls {
                     if self.state.active {
                         self.shown_at = Some(std::time::Instant::now());
                     }
-                    return Flow::Redraw;
+                    // The surface size depends on the mode (card vs strip), so
+                    // the layer surface has to be resized before painting.
+                    return Flow::Resize;
                 }
                 Flow::Idle
             }

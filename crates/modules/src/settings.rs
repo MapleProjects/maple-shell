@@ -2689,10 +2689,23 @@ impl Module for Settings {
                             }
                         }
                         Action::ToggleMonitorEnabled => {
-                            if let Some(mut m) = self.monitors.get(self.selected_monitor).cloned() {
-                                m.enabled = !m.enabled;
-                                m.disabled = !m.enabled;
-                                self.commit_monitor(m);
+                            if let Some(m) = self.monitors.get(self.selected_monitor).cloned() {
+                                if m.enabled {
+                                    // Switching off keeps the snapshot as-is: the
+                                    // persisted block keeps its mode and position.
+                                    let mut off = m;
+                                    off.enabled = false;
+                                    off.disabled = true;
+                                    self.commit_monitor(off);
+                                } else if let Some(on) =
+                                    super::display::enable_monitor(&self.monitors, self.selected_monitor)
+                                {
+                                    // Switching on must place the output beside the
+                                    // others. Committing the raw snapshot would reuse
+                                    // the -1,-1 of a disabled output, clamp it to 0x0
+                                    // and stack it on the primary screen.
+                                    self.commit_monitor(on);
+                                }
                             }
                         }
                         Action::CycleMonitorMode => {
