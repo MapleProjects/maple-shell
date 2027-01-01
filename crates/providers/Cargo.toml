@@ -12,5 +12,6 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 ureq = { workspace = true }
+cairo-rs = { workspace = true }
 zbus = { version = "6.6", features = ["tokio"] }
 tokio = { workspace = true }

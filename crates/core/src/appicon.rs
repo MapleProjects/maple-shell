@@ -527,11 +527,41 @@ pub fn draw_icon_name(
     cy: f64,
     tint: maple_theme::Rgba,
 ) -> bool {
+    draw_icon_source(cr, name, false, size, cx, cy, tint)
+}
+
+/// Paint a tray icon: a themed icon name, or the PNG path the tray provider
+/// rendered from the item's `IconPixmap`.
+///
+/// `mono` forces the tint path for pixmaps that are a single-colour glyph
+/// (white on transparent): painted verbatim they vanish on a light bar, which
+/// is exactly what happened to OBS, Chrome and ZapFast.
+pub fn draw_tray_icon(
+    cr: &cairo::Context,
+    source: &str,
+    mono: bool,
+    size: f64,
+    cx: f64,
+    cy: f64,
+    tint: maple_theme::Rgba,
+) -> bool {
+    draw_icon_source(cr, source, mono, size, cx, cy, tint)
+}
+
+fn draw_icon_source(
+    cr: &cairo::Context,
+    name: &str,
+    force_tint: bool,
+    size: f64,
+    cx: f64,
+    cy: f64,
+    tint: maple_theme::Rgba,
+) -> bool {
     if name.is_empty() {
         return false;
     }
     let Some(path) = find_icon_file(name) else { return false };
-    let symbolic = name.ends_with("-symbolic");
+    let symbolic = force_tint || name.ends_with("-symbolic");
     let key = format!(
         "{}@{}@{}",
         path.to_string_lossy(),

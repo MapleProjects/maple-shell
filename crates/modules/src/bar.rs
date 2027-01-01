@@ -77,6 +77,12 @@ struct Workspace {
     name: String,
     active: bool,
     windows: u8,
+    /// Output this workspace belongs to, as reported by the compositor.
+    /// The bar draws one surface per screen and must list only the workspaces
+    /// of its own output: without this every bar showed the same global list,
+    /// so workspace 2 of the laptop and workspace 2 of the TV looked identical
+    /// and carried the other screen's app icons.
+    monitor: String,
     /// Window classes on this workspace, in stacking order.
     classes: Vec<String>,
     /// The workspace's dominant window: the app with the largest window area,
@@ -92,6 +98,15 @@ struct Workspace {
 struct BarState {
     workspaces: Vec<Workspace>,
     active_workspace: i64,
+    /// Active workspace of EVERY output, keyed by output name.
+    ///
+    /// `hyprland.activeworkspace` only reports the workspace of the FOCUSED
+    /// monitor, so a single `active_workspace` left the other screen with no
+    /// active slot at all: its blue dot was painted on slot 1 (the fallback)
+    /// while the real active workspace was somewhere else. Hyprland exposes one
+    /// active workspace per monitor in `monitors -j`, which is what fills this
+    /// map.
+    active_by_output: std::collections::HashMap<String, i64>,
     clock_hour: String,
     clock_minute: String,
     clock_date: String,
@@ -124,7 +139,133 @@ struct TrayItem {
     service: String,
     path: String,
     title: String,
+    /// Themed icon name from the item's `IconName` (may be empty).
     icon: String,
+    /// Absolute path of the PNG the provider rendered from `IconPixmap`.
+    pixmap: String,
+    /// The pixmap is a single-colour glyph and must be tinted.
+    mono: bool,
+    id: String,
+    status: String,
+    /// Object path of the item's own DBusMenu, when it exposes one.
+    menu: String,
+    /// PID of the process that owns the item's bus name.
+    pid: i32,
+}
+
+impl TrayItem {
+    /// Stable identity: the pin/unpin lists and the drag state key on it.
+    fn key(&self) -> String {
+        format!("{}{}", self.service, self.path)
+    }
+
+    /// What to paint: the themed name wins, the pixmap is the fallback.
+    fn icon_source(&self) -> &str {
+        if !self.icon.is_empty() {
+            &self.icon
+        } else {
+            &self.pixmap
+        }
+    }
+
+    /// Human label for the overflow box and the context menu.
+    fn label(&self) -> String {
+        if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.id.is_empty() {
+            self.id.clone()
+        } else {
+            self.service
+                .rsplit('.')
+                .next()
+                .unwrap_or("app")
+                .to_string()
+        }
+    }
+}
+
+/// What a row of the tray context menu does.
+#[derive(Debug, Clone, PartialEq)]
+enum TrayMenuAction {
+    /// Raise the app's window (StatusNotifierItem `Activate`).
+    Open,
+    /// Close the app's windows, leaving the process alive.
+    CloseWindow,
+    /// Terminate the app.
+    Quit,
+    /// Keep the icon on the bar.
+    Pin,
+    /// Move the icon into the overflow box.
+    Unpin,
+}
+
+/// The open context menu of one tray icon.
+#[derive(Debug, Clone)]
+struct TrayMenu {
+    key: String,
+    service: String,
+    path: String,
+    title: String,
+    pid: i32,
+    /// Rect of the icon that opened the menu: the card is placed NEXT to it,
+    /// never on top of it.
+    anchor: (f64, f64, f64, f64),
+    actions: Vec<TrayMenuAction>,
+}
+
+/// A tray icon being dragged with the pointer.
+#[derive(Debug, Clone)]
+struct TrayDrag {
+    key: String,
+    service: String,
+    path: String,
+    title: String,
+    icon: String,
+    mono: bool,
+    /// The drag started inside the overflow box (so dropping it on the bar
+    /// pins it) instead of on the bar (dropping it in the box unpins it).
+    from_box: bool,
+    x: f64,
+    y: f64,
+}
+
+/// Animation state owned by ONE output.
+///
+/// Every screen animates its own indicator, hover pill and occupancy, so a
+/// workspace change on one monitor never moves anything on another.
+#[derive(Debug, Clone)]
+struct OutputAnim {
+    /// Slot the active-workspace indicator is heading to.
+    indicator_target: f64,
+    /// Leading edge of the active indicator (fast, end4-pC's `idx1`).
+    ind_lead: maple_core::anim::Anim,
+    /// Trailing edge of the active indicator (slow, end4-pC's `idx2`).
+    /// The gap between lead and trail is what makes the pill stretch like a
+    /// liquid while it travels between two slots.
+    ind_trail: maple_core::anim::Anim,
+    /// Leading edge of the hover indicator.
+    hover_lead: maple_core::anim::Anim,
+    /// Trailing edge of the hover indicator.
+    hover_trail: maple_core::anim::Anim,
+    /// Hover overlay opacity 0..1 (end4-pC's StateLayer hover = 0.08).
+    hover_alpha: maple_core::anim::Anim,
+    /// Animated occupancy per visible slot (0..1). Drives the merged runs so
+    /// they grow and shrink like a liquid instead of snapping.
+    occ: Vec<maple_core::anim::Anim>,
+}
+
+impl Default for OutputAnim {
+    fn default() -> Self {
+        Self {
+            indicator_target: 0.0,
+            ind_lead: maple_core::anim::Anim::new(0.0),
+            ind_trail: maple_core::anim::Anim::new(0.0),
+            hover_lead: maple_core::anim::Anim::new(0.0),
+            hover_trail: maple_core::anim::Anim::new(0.0),
+            hover_alpha: maple_core::anim::Anim::new(0.0),
+            occ: Vec::new(),
+        }
+    }
 }
 
 pub struct Bar {
@@ -149,28 +290,47 @@ pub struct Bar {
     tray_toggle_hit: Option<(f64, f64, f64, f64)>,
     /// How many tray icons stay visible on the bar when the box is closed.
     tray_visible: usize,
-    /// Slot the active-workspace indicator is heading to.
-    indicator_target: f64,
-    /// Leading edge of the active indicator (fast, end4-pC's `idx1`).
-    ind_lead: maple_core::anim::Anim,
-    /// Trailing edge of the active indicator (slow, end4-pC's `idx2`).
-    /// The gap between lead and trail is what makes the pill stretch like a
-    /// liquid while it travels between two slots.
-    ind_trail: maple_core::anim::Anim,
-    /// Leading edge of the hover indicator.
-    hover_lead: maple_core::anim::Anim,
-    /// Trailing edge of the hover indicator.
-    hover_trail: maple_core::anim::Anim,
-    /// Hover overlay opacity 0..1 (end4-pC's StateLayer hover = 0.08).
-    hover_alpha: maple_core::anim::Anim,
+    /// Tray items the user dragged out of the box onto the bar (persisted).
+    tray_pinned: Vec<String>,
+    /// Tray items the user dragged from the bar into the box (persisted).
+    tray_unpinned: Vec<String>,
+    /// Free order of the tray icons, as dragged by the user (persisted).
+    tray_order: Vec<String>,
+    /// Pointer press on a tray icon: (key, x, y, from_box). A release without
+    /// movement is a click (activate); movement turns it into a drag.
+    tray_press: Option<(String, f64, f64, bool)>,
+    /// The tray icon currently being dragged.
+    tray_drag: Option<TrayDrag>,
+    /// Open context menu of a tray icon (right click).
+    tray_menu: Option<TrayMenu>,
+    /// Rows of the open context menu: (x, y, w, h, action).
+    tray_menu_rows: Vec<(f64, f64, f64, f64, TrayMenuAction)>,
+    /// True once the pin/unpin lists were read from disk.
+    tray_prefs_loaded: bool,
+    /// Rect of the open overflow box, recorded during draw (x, y, w, h).
+    tray_box_rect: Option<(f64, f64, f64, f64)>,
+    /// Rect of the open context menu, recorded during draw (x, y, w, h).
+    tray_menu_rect: Option<(f64, f64, f64, f64)>,
+    /// Reveal progress 0..1 of the tray panel (open/close animation).
+    tray_reveal: maple_core::anim::Anim,
+    /// Reveal progress 0..1 of the tray context menu (open animation).
+    tray_menu_reveal: maple_core::anim::Anim,
+    /// Per-output animation state, keyed by output name.
+    ///
+    /// The bar draws one surface per screen but the module is a single object,
+    /// so a shared indicator made the pill of one screen chase the active slot
+    /// of another: moving to workspace 3 on the TV dragged the laptop's pill
+    /// from slot 1 to slot 3. Every screen now owns its own followers.
+    anims: std::collections::HashMap<String, OutputAnim>,
     /// Output the pointer is currently over (empty = unknown). The hover
     /// overlay is painted only on that screen.
     pointer_output: String,
+    /// Output of the surface being drawn. `draw()` runs once per output, so
+    /// this is refreshed at the top of every frame and lets the workspace
+    /// helpers resolve local slot numbers for the right screen.
+    surface_output: String,
     /// Frame-rate independent clock for the animations above.
     clock: maple_core::anim::Clock,
-    /// Animated occupancy per visible slot (0..1). Drives the merged runs so
-    /// they grow and shrink like a liquid instead of snapping.
-    occ: Vec<maple_core::anim::Anim>,
     /// When the pointer entered the resource zone. `Some` while hovering; the
     /// popup opens after a short dwell, like end4-pC's hover popups.
     resources_hover_since: Option<std::time::Instant>,
@@ -242,15 +402,30 @@ const TRAY_TOGGLE_HIT: usize = 19_999;
 /// Base index for the tray icons inside the open overflow box.
 const TRAY_BOX_HIT_BASE: usize = 30_000;
 
+/// Base index for the rows of the tray context menu.
+const TRAY_MENU_HIT_BASE: usize = 40_000;
+
 /// How many tray icons stay on the bar before the rest go into the box.
 const TRAY_VISIBLE: usize = 3;
 
-/// Width of the overflow box, in design pixels.
-const TRAY_BOX_W: f64 = 168.0;
-/// Height of one row inside the overflow box.
-const TRAY_BOX_ROW: f64 = 30.0;
+/// Columns of the overflow box grid (Windows-style icon grid, no labels).
+const TRAY_BOX_COLS: usize = 4;
+/// Side of one icon cell inside the overflow box, in design pixels.
+const TRAY_BOX_CELL: f64 = 40.0;
 /// Padding inside the overflow box.
-const TRAY_BOX_PAD: f64 = 6.0;
+const TRAY_BOX_PAD: f64 = 8.0;
+/// Width of the overflow box, in design pixels: the grid plus its padding.
+const TRAY_BOX_W: f64 = 176.0;
+/// Width reserved for the tooltip that shows the app name on hover.
+const TRAY_TIP_W: f64 = 170.0;
+/// Width of the tray context menu, in design pixels.
+const TRAY_MENU_W: f64 = 190.0;
+/// Height of one row of the context menu.
+const TRAY_MENU_ROW: f64 = 32.0;
+/// Padding inside the context menu.
+const TRAY_MENU_PAD: f64 = 6.0;
+/// Pointer travel (px) that turns a press on a tray icon into a drag.
+const TRAY_DRAG_THRESHOLD: f64 = 6.0;
 
 /// Sentinel hover index for the launcher button (workspaces use 0..n).
 const LAUNCHER_HIT: usize = 9999;
@@ -296,7 +471,26 @@ impl Bar {
         state.bluetooth_icon = "bluetooth_disabled".into();
         state.weather_icon = "cloud".into();
         state.kb_layout = "us".into();
-        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, indicator_target: 0.0, ind_lead: maple_core::anim::Anim::new(0.0), ind_trail: maple_core::anim::Anim::new(0.0), hover_lead: maple_core::anim::Anim::new(0.0), hover_trail: maple_core::anim::Anim::new(0.0), hover_alpha: maple_core::anim::Anim::new(0.0), pointer_output: String::new(), clock: maple_core::anim::Clock::new(), occ: Vec::new(), resources_hover_since: None, resources_opened_by_hover: false, clock_hit: None, calendar_open: false, calendar_reveal: maple_core::anim::Anim::new(0.0), calendar_month: None, timezones: Vec::new(), tz_scroll: 0.0, calendar_rows: Vec::new(), timezone: String::new(), initialized: false }
+        Bar { state, config, hovered: None, ws_hits: Vec::new(), launcher_hit: None, resources_hit: None, status_hits: Vec::new(), tray_hits: Vec::new(), tray_open: false, tray_box_hits: Vec::new(), tray_toggle_hit: None, tray_visible: 3, tray_pinned: Vec::new(), tray_unpinned: Vec::new(), tray_order: Vec::new(), tray_press: None, tray_drag: None, tray_menu: None, tray_menu_rows: Vec::new(), tray_prefs_loaded: false, tray_box_rect: None, tray_menu_rect: None, tray_reveal: maple_core::anim::Anim::new(0.0), tray_menu_reveal: maple_core::anim::Anim::new(0.0), anims: std::collections::HashMap::new(), pointer_output: String::new(), surface_output: String::new(), clock: maple_core::anim::Clock::new(), resources_hover_since: None, resources_opened_by_hover: false, clock_hit: None, calendar_open: false, calendar_reveal: maple_core::anim::Anim::new(0.0), calendar_month: None, timezones: Vec::new(), tz_scroll: 0.0, calendar_rows: Vec::new(), timezone: String::new(), initialized: false }
+    }
+
+    /// Animation state of one output, created on first use.
+    ///
+    /// Keyed by output name so every screen keeps its own indicator, hover
+    /// pill and occupancy. A single shared set made the pill of one monitor
+    /// chase the active slot of another.
+    fn anim_for(&mut self, output: &str) -> &mut OutputAnim {
+        let shown = self.config.workspaces.shown.max(1) as usize;
+        let entry = self.anims.entry(output.to_string()).or_default();
+        if entry.occ.len() != shown {
+            entry.occ.resize_with(shown, || maple_core::anim::Anim::new(0.0));
+        }
+        entry
+    }
+
+    /// Read-only animation state of one output.
+    fn anim_of(&self, output: &str) -> Option<&OutputAnim> {
+        self.anims.get(output)
     }
 
     fn status_enabled(&self, id: &str) -> bool {
@@ -337,17 +531,87 @@ impl Bar {
         for w in self.state.workspaces.iter_mut() {
             w.active = w.id == ws;
         }
+        // The indicator lives on the surface of the output that owns this
+        // workspace. A workspace on another screen must not move this bar's
+        // pill: each screen tracks its own active slot, so the animation is
+        // applied ONLY to the output that owns `ws`.
+        let Some(owner) = self
+            .state
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws)
+            .map(|w| w.monitor.clone())
+            .filter(|m| !m.is_empty())
+        else {
+            return;
+        };
+        self.state.active_by_output.insert(owner.clone(), ws);
+        self.place_indicator(&owner, ws);
+    }
+
+    /// Move one output's indicator to the local slot of `ws`.
+    ///
+    /// Split out of [`Self::set_active_workspace`] because the per-output
+    /// active workspace also arrives from `hyprland.monitors`, which must
+    /// reposition every screen, not only the focused one.
+    fn place_indicator(&mut self, output: &str, ws: i64) {
         let shown = self.config.workspaces.shown.max(1) as i64;
-        let group = (ws - 1) / shown;
+        // Local slot of `ws` on its own output.
+        let mut ids: Vec<i64> = self
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.id > 0 && w.monitor == output)
+            .map(|w| w.id)
+            .collect();
+        ids.sort_unstable();
+        let local = ids
+            .iter()
+            .position(|id| *id == ws)
+            .map(|p| p as i64 + 1)
+            .unwrap_or(1);
+        let group = (local - 1) / shown;
         let first = group * shown + 1;
-        let slot = (ws - first).max(0) as f32;
-        if (self.indicator_target - slot as f64).abs() > 0.001 {
-            self.indicator_target = slot as f64;
+        let slot = (local - first).max(0) as f32;
+        let anim = self.anim_for(output);
+        if (anim.indicator_target - slot as f64).abs() > 0.001 {
+            anim.indicator_target = slot as f64;
             // Leading edge 100 ms, trailing edge 300 ms: the pill stretches
             // while it travels.
-            self.ind_lead.to(slot, 100);
-            self.ind_trail.to(slot, 300);
+            anim.ind_lead.to(slot, 100);
+            anim.ind_trail.to(slot, 300);
         }
+    }
+
+    /// Active workspace of one output.
+    ///
+    /// Falls back to the global `active_workspace` only when the map has no
+    /// entry yet (the first frames, before `hyprland.monitors` arrives), so a
+    /// screen never shows a stale dot from another monitor.
+    fn active_on(&self, output: &str) -> i64 {
+        self.state
+            .active_by_output
+            .get(output)
+            .copied()
+            .unwrap_or(self.state.active_workspace)
+    }
+
+    /// Local slot number (1..=N) of a workspace on the output this bar draws.
+    ///
+    /// Hyprland numbers workspaces globally (1-10 on the first output, 11-20 on
+    /// the second…), but every screen must read 1..10. `None` means the
+    /// workspace belongs to another output.
+    fn local_slot_of(&self, ws: i64) -> Option<i64> {
+        let output = self.surface_output.as_str();
+        let mut ids: Vec<i64> = self
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.id > 0 && (output.is_empty() || w.monitor == output))
+            .map(|w| w.id)
+            .collect();
+        ids.sort_unstable();
+        ids.iter().position(|id| *id == ws).map(|p| p as i64 + 1)
     }
 
     /// Advance every animation by `dt` seconds. Returns true when something
@@ -363,33 +627,58 @@ impl Bar {
     /// reads as a liquid while the pill travels between two slots.
     fn animate(&mut self, dt: f32) -> bool {
         let mut dirty = false;
-        dirty |= self.ind_lead.advance(dt);
-        dirty |= self.ind_trail.advance(dt);
-        dirty |= self.hover_lead.advance(dt);
-        dirty |= self.hover_trail.advance(dt);
-        dirty |= self.hover_alpha.advance(dt);
-
-        // Occupancy per slot: 0 = empty, 1 = occupied. Drives the merged runs.
         let shown = self.config.workspaces.shown.max(1) as usize;
-        if self.occ.len() != shown {
-            self.occ.resize_with(shown, || maple_core::anim::Anim::new(0.0));
-        }
-        let group = ((self.state.active_workspace.max(1) - 1) / shown as i64) as i64;
-        let first = group * shown as i64 + 1;
-        for i in 0..shown {
-            let id = first + i as i64;
-            let occupied = self
+
+        // Every output animates on its own. The followers are advanced for all
+        // of them, not only the surface being drawn: a screen that is not
+        // repainting this frame must still finish its own transition.
+        let outputs: Vec<String> = self.anims.keys().cloned().collect();
+        for output in outputs {
+            // Occupancy is resolved on the LOCAL slot numbering of that
+            // output, so the merged runs describe the workspaces actually
+            // shown on that screen instead of the global ids.
+            let mut local_ids: Vec<i64> = self
                 .state
                 .workspaces
                 .iter()
-                .find(|w| w.id == id)
-                .map(|w| !w.classes.is_empty())
-                .unwrap_or(false);
-            let target = if occupied { 1.0 } else { 0.0 };
-            if (self.occ[i].target() - target).abs() > f32::EPSILON {
-                self.occ[i].to(target, 160);
+                .filter(|w| w.id > 0 && (output.is_empty() || w.monitor == output))
+                .map(|w| w.id)
+                .collect();
+            local_ids.sort_unstable();
+            let active_local = local_ids
+                .iter()
+                .position(|id| *id == self.active_on(&output))
+                .map(|p| p as i64 + 1)
+                .unwrap_or(1);
+            let group = ((active_local.max(1) - 1) / shown as i64) as i64;
+            let first = group * shown as i64 + 1;
+
+            // Occupancy targets are computed before borrowing the animation
+            // state mutably, so the borrow checker sees no overlap.
+            let mut targets = Vec::with_capacity(shown);
+            for i in 0..shown {
+                let slot = first + i as i64;
+                let occupied = local_ids
+                    .get((slot - 1).max(0) as usize)
+                    .and_then(|id| self.state.workspaces.iter().find(|w| w.id == *id))
+                    .map(|w| !w.classes.is_empty())
+                    .unwrap_or(false);
+                targets.push(if occupied { 1.0 } else { 0.0 });
             }
-            dirty |= self.occ[i].advance(dt);
+
+            let anim = self.anim_for(&output);
+            dirty |= anim.ind_lead.advance(dt);
+            dirty |= anim.ind_trail.advance(dt);
+            dirty |= anim.hover_lead.advance(dt);
+            dirty |= anim.hover_trail.advance(dt);
+            dirty |= anim.hover_alpha.advance(dt);
+
+            for (i, target) in targets.into_iter().enumerate() {
+                if (anim.occ[i].target() - target).abs() > f32::EPSILON {
+                    anim.occ[i].to(target, 160);
+                }
+                dirty |= anim.occ[i].advance(dt);
+            }
         }
         dirty
     }
@@ -463,6 +752,348 @@ impl Bar {
             }
         }
     }
+
+    /// Which tray items stay on the bar and which live in the overflow box.
+    ///
+    /// Windows-style: the bar shows `TRAY_VISIBLE` icons and the rest go into
+    /// the box the chevron opens. Dragging an icon out of the box pins it to
+    /// the bar and dragging one from the bar into the box unpins it; both
+    /// choices persist in `tray.json`.
+    fn tray_layout(&self) -> (Vec<usize>, Vec<usize>) {
+        // The user's free order wins: icons are listed in the order they were
+        // dragged into, and any icon that never was dragged keeps its
+        // registration order at the end.
+        let mut order: Vec<usize> = Vec::with_capacity(self.state.tray.len());
+        for key in &self.tray_order {
+            if let Some(i) = self.state.tray.iter().position(|it| &it.key() == key) {
+                if !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+        }
+        for i in 0..self.state.tray.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+
+        let mut visible: Vec<usize> = Vec::new();
+        let mut hidden: Vec<usize> = Vec::new();
+        for &i in &order {
+            let key = self.state.tray[i].key();
+            if self.tray_pinned.contains(&key) {
+                visible.push(i);
+            } else if self.tray_unpinned.contains(&key) {
+                hidden.push(i);
+            }
+        }
+        // Fill the remaining slots on the bar in order. Pinned icons always
+        // keep their slot: dragging one out of the panel must put it on the
+        // bar, even when the bar is already full.
+        let cap = self.tray_visible.max(visible.len());
+        for &i in &order {
+            if visible.len() >= cap {
+                break;
+            }
+            let key = self.state.tray[i].key();
+            if visible.contains(&i) || hidden.contains(&i) {
+                continue;
+            }
+            if self.tray_unpinned.contains(&key) {
+                continue;
+            }
+            visible.push(i);
+        }
+        // Everything else goes into the panel, in the same free order.
+        for &i in &order {
+            if !visible.contains(&i) && !hidden.contains(&i) {
+                hidden.push(i);
+            }
+        }
+        (visible, hidden)
+    }
+
+    /// Move a tray icon to the position of another one inside the panel.
+    ///
+    /// This is the free reorganisation: the dragged icon takes the target's
+    /// slot and the rest shift, exactly like dragging icons around in a
+    /// Windows tray panel. The resulting order is persisted.
+    fn reorder_tray(&mut self, dragged: &str, target: &str) {
+        if dragged == target {
+            return;
+        }
+        // Materialise the current visual order first, so the move is relative
+        // to what the user actually sees.
+        let (_, hidden) = self.tray_layout();
+        let mut order: Vec<String> = hidden
+            .iter()
+            .map(|i| self.state.tray[*i].key())
+            .collect();
+        // Include the icons that live on the bar too, so the order is global.
+        for item in &self.state.tray {
+            let k = item.key();
+            if !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        let Some(from) = order.iter().position(|k| k == dragged) else {
+            return;
+        };
+        let Some(to) = order.iter().position(|k| k == target) else {
+            return;
+        };
+        let key = order.remove(from);
+        order.insert(to, key);
+        self.tray_order = order;
+        save_tray_prefs(&self.tray_pinned, &self.tray_unpinned, &self.tray_order);
+    }
+
+    /// Pin a tray item to the bar (dragged out of the box).
+    fn pin_tray(&mut self, key: &str) {
+        self.tray_unpinned.retain(|k| k != key);
+        if !self.tray_pinned.iter().any(|k| k == key) {
+            self.tray_pinned.push(key.to_string());
+        }
+        save_tray_prefs(&self.tray_pinned, &self.tray_unpinned, &self.tray_order);
+    }
+
+    /// Move a tray item into the overflow box (dragged off the bar).
+    fn unpin_tray(&mut self, key: &str) {
+        self.tray_pinned.retain(|k| k != key);
+        if !self.tray_unpinned.iter().any(|k| k == key) {
+            self.tray_unpinned.push(key.to_string());
+        }
+        save_tray_prefs(&self.tray_pinned, &self.tray_unpinned, &self.tray_order);
+    }
+
+    /// Open or close the tray panel with the shared animation engine.
+    ///
+    /// The duration comes from `theme.animation`, which is already multiplied
+    /// by the global animation speed and is 0 when animations are disabled, so
+    /// the panel respects the global animation scale like every other module.
+    fn set_tray_open(&mut self, open: bool, theme: &Theme) {
+        if self.tray_open == open {
+            return;
+        }
+        self.tray_open = open;
+        let ms = theme.animation.short_ms;
+        self.tray_reveal.to(if open { 1.0 } else { 0.0 }, ms);
+    }
+
+    /// Open the context menu of a tray icon at the pointer position.
+    fn open_tray_menu(&mut self, service: &str, path: &str, anchor: (f64, f64, f64, f64), theme: &Theme) {
+        let Some(item) = self
+            .state
+            .tray
+            .iter()
+            .find(|i| i.service == service && i.path == path)
+            .cloned()
+        else {
+            return;
+        };
+        let key = item.key();
+        let pinned = self.tray_pinned.contains(&key);
+        let mut actions = vec![TrayMenuAction::Open, TrayMenuAction::CloseWindow, TrayMenuAction::Quit];
+        if pinned {
+            actions.push(TrayMenuAction::Unpin);
+        } else {
+            actions.push(TrayMenuAction::Pin);
+        }
+        self.tray_menu = Some(TrayMenu {
+            key,
+            service: item.service.clone(),
+            path: item.path.clone(),
+            title: item.label(),
+            pid: item.pid,
+            anchor,
+            actions,
+        });
+        // Flow-style entrance: the card slides out of the icon and fades in.
+        self.tray_menu_reveal.snap(0.0);
+        self.tray_menu_reveal.to(1.0, theme.animation.short_ms);
+    }
+
+    /// Run one row of the open context menu.
+    fn fire_tray_menu(&mut self, action: TrayMenuAction) {
+        let Some(menu) = self.tray_menu.clone() else { return };
+        match action {
+            TrayMenuAction::Open => activate_tray_item(&menu.service, &menu.path),
+            TrayMenuAction::CloseWindow => {
+                let item = TrayItem {
+                    service: menu.service.clone(),
+                    path: menu.path.clone(),
+                    title: menu.title.clone(),
+                    pid: menu.pid,
+                    ..Default::default()
+                };
+                close_tray_windows(&item);
+            }
+            TrayMenuAction::Quit => {
+                let item = TrayItem {
+                    service: menu.service.clone(),
+                    path: menu.path.clone(),
+                    title: menu.title.clone(),
+                    pid: menu.pid,
+                    ..Default::default()
+                };
+                quit_tray_item(&item);
+            }
+            TrayMenuAction::Pin => self.pin_tray(&menu.key),
+            TrayMenuAction::Unpin => self.unpin_tray(&menu.key),
+        }
+        self.tray_menu = None;
+    }
+
+    /// The tray context menu: a card to the right of the bar with the app's
+    /// actions (open, close the window, quit, pin/unpin).
+    fn draw_tray_menu(&mut self, cr: &Context, theme: &Theme, size: SurfaceSize) {
+        self.tray_menu_rows.clear();
+        self.tray_menu_rect = None;
+        let Some(menu) = self.tray_menu.clone() else { return };
+        let w = theme.px(theme.sizes.vertical_bar_width as f64);
+        let row_h = theme.px(TRAY_MENU_ROW);
+        let pad = theme.px(TRAY_MENU_PAD);
+        let menu_w = theme.px(TRAY_MENU_W);
+        let header_h = theme.px(26.0);
+        let menu_h = pad * 2.0 + header_h + row_h * menu.actions.len() as f64;
+        // The card opens NEXT to the icon, never on top of it: to the right of
+        // whatever holds the icon (the bar column or the tray panel), and
+        // vertically aligned with the icon itself.
+        let (ax, ay, aw, ah) = menu.anchor;
+        let gap = theme.px(8.0);
+        // Right edge of the container the icon lives in: the panel when the
+        // icon is inside it, the bar column otherwise.
+        let container_right = match self.tray_box_rect {
+            Some((bx, by, bw, bh))
+                if ax >= bx && ax <= bx + bw && ay >= by && ay <= by + bh =>
+            {
+                bx + bw
+            }
+            _ => w,
+        };
+        let x = (container_right + gap)
+            .min(size.width as f64 - menu_w - theme.px(4.0))
+            .max(0.0);
+        // Align the card's header with the icon's centre, then clamp on screen.
+        let y = (ay + ah / 2.0 - header_h / 2.0 - pad)
+            .min(size.height as f64 - menu_h - theme.px(4.0))
+            .max(theme.px(4.0));
+        self.tray_menu_rect = Some((x, y, menu_w, menu_h));
+        // Flow-style entrance: the card slides out of the icon and fades in.
+        // `tray_menu_reveal` is driven by the shared animation engine, so the
+        // global animation speed scales it and disabling animations snaps it.
+        let reveal = self.tray_menu_reveal.value_f64();
+        if reveal <= 0.001 {
+            return;
+        }
+        cr.save().ok();
+        cr.translate(-(1.0 - reveal) * theme.px(10.0), 0.0);
+        cr.push_group();
+        let radius = theme.rounding.normal as f64;
+        paint_shadow(cr, theme, x, y, menu_w, menu_h, radius, theme.px(10.0));
+        fill_rounded(cr, x, y, menu_w, menu_h, radius, theme.surface_for("bar", 2));
+        stroke_rounded(
+            cr,
+            x,
+            y,
+            menu_w,
+            menu_h,
+            radius,
+            1.0,
+            theme.colors.outline_variant.with_alpha(0.35),
+        );
+        let smallest = theme.fonts.size.small as f64;
+        // Header: the app name, ellipsized.
+        let (_, hh) = measure_text(&menu.title, &theme.fonts.family.main, smallest, pango::Weight::Bold);
+        draw_text(
+            cr,
+            &menu.title,
+            &theme.fonts.family.main,
+            smallest,
+            pango::Weight::Bold,
+            theme.colors.on_surface.with_alpha(0.65),
+            1.0,
+            x + pad + theme.px(8.0),
+            y + pad + (header_h - hh) / 2.0,
+            Some(menu_w - pad * 2.0 - theme.px(8.0)),
+            true,
+        );
+        let mut ry = y + pad + header_h;
+        for action in &menu.actions {
+            let (icon, label, color) = match action {
+                TrayMenuAction::Open => ("open_in_new", "Abrir", theme.colors.on_surface),
+                TrayMenuAction::CloseWindow => ("close", "Cerrar ventana", theme.colors.on_surface),
+                TrayMenuAction::Quit => ("power_settings_new", "Salir", theme.colors.error),
+                TrayMenuAction::Pin => ("keep", "Fijar en la barra", theme.colors.on_surface),
+                TrayMenuAction::Unpin => ("keep_off", "Quitar de la barra", theme.colors.on_surface),
+            };
+            let hit = (x, ry, menu_w, row_h);
+            self.tray_menu_rows.push((hit.0, hit.1, hit.2, hit.3, action.clone()));
+            let hovered = self.hovered == Some(TRAY_MENU_HIT_BASE + self.tray_menu_rows.len() - 1);
+            if hovered {
+                fill_rounded(
+                    cr,
+                    x + theme.px(2.0),
+                    ry + theme.px(1.0),
+                    menu_w - theme.px(4.0),
+                    row_h - theme.px(2.0),
+                    theme.rounding.small as f64,
+                    theme.colors.layer2_hover,
+                );
+            }
+            let icon_cx = x + pad + theme.px(10.0);
+            let icon_cy = ry + row_h / 2.0;
+            draw_icon(cr, theme, icon, theme.px(16.0), color, 1.0, icon_cx, icon_cy);
+            let (_, th) = measure_text(label, &theme.fonts.family.main, smallest, pango::Weight::Normal);
+            draw_text(
+                cr,
+                label,
+                &theme.fonts.family.main,
+                smallest,
+                pango::Weight::Normal,
+                color,
+                1.0,
+                x + pad + theme.px(26.0),
+                icon_cy - th / 2.0,
+                Some(menu_w - pad * 2.0 - theme.px(26.0)),
+                true,
+            );
+            ry += row_h;
+        }
+        cr.pop_group_to_source().ok();
+        cr.paint_with_alpha(reveal).ok();
+        cr.restore().ok();
+    }
+
+    /// The icon being dragged, painted under the pointer.
+    fn draw_tray_drag(&mut self, cr: &Context, theme: &Theme) {
+        let Some(drag) = self.tray_drag.clone() else { return };
+        let r = theme.px(15.0);
+        fill_rounded(
+            cr,
+            drag.x - r,
+            drag.y - r,
+            r * 2.0,
+            r * 2.0,
+            r,
+            theme.colors.primary_container.with_alpha(0.85),
+        );
+        let item = TrayItem {
+            icon: drag.icon.clone(),
+            mono: drag.mono,
+            ..Default::default()
+        };
+        draw_tray_icon_at(
+            cr,
+            &item,
+            theme,
+            theme.px(18.0),
+            drag.x,
+            drag.y,
+            theme.colors.on_primary_container,
+        );
+    }
+
 }
 
 /// Every timezone the system knows, for the calendar popover.
@@ -527,7 +1158,10 @@ impl Module for Bar {
         //
         // The exclusive zone stays at the bar width, and `input_region` keeps
         // the empty area click-through, so a wide surface costs nothing.
-        let width = bar_w + theme.pxi(CALENDAR_W);
+        // Wide enough for the calendar popover AND for the tray panel plus the
+        // context menu that opens beside it.
+        let tray_span = TRAY_BOX_W + TRAY_MENU_W + 24.0;
+        let width = bar_w + theme.pxi(CALENDAR_W.max(tray_span));
         Some((Some(width), None, zone))
     }
 
@@ -546,6 +1180,19 @@ impl Module for Bar {
         let bar_w = theme.px(theme.sizes.vertical_bar_width as f64) as i32;
         let h = size.height as i32;
         let mut rects = vec![(0, 0, bar_w, h)];
+        // The overflow box and the context menu live in the reserved area to
+        // the right of the bar: without their rects the pointer would fall
+        // through to the desktop and neither could be clicked or dragged.
+        if self.tray_open {
+            if let Some((bx, by, bw, bh)) = self.tray_box_rect {
+                rects.push((bx as i32, by as i32, bw as i32, bh as i32));
+            }
+        }
+        if self.tray_menu.is_some() {
+            if let Some((mx, my, mw, mh)) = self.tray_menu_rect {
+                rects.push((mx as i32, my as i32, mw as i32, mh as i32));
+            }
+        }
         if self.calendar_open {
             if let Some((_, clock_y, _, clock_h)) = self.clock_hit {
                 let panel_h = theme.px(CALENDAR_H).min(size.height as f64 - theme.px(16.0));
@@ -561,28 +1208,52 @@ impl Module for Bar {
         InputRegion::Rects(rects)
     }
 
-    fn init(&mut self, theme: &Theme, _size: SurfaceSize) {
+    fn init(&mut self, theme: &Theme, size: SurfaceSize) {
         self.state.clock_hour = current_hour();
         self.state.clock_minute = current_minute();
         self.state.clock_date = current_date();
         let _ = theme;
         // Place the indicator on the active workspace without animating in.
-        let ws = self.state.active_workspace.max(1);
+        // Each output snaps its OWN followers: a freshly spawned bar must not
+        // animate in from slot 0, and it must not inherit another screen's
+        // position.
+        let output = size.output_name().to_string();
         let shown = self.config.workspaces.shown.max(1) as i64;
-        let group = (ws - 1) / shown;
+        let mut ids: Vec<i64> = self
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.id > 0 && (output.is_empty() || w.monitor == output))
+            .map(|w| w.id)
+            .collect();
+        ids.sort_unstable();
+        let local = ids
+            .iter()
+            .position(|id| *id == self.active_on(&output))
+            .map(|p| p as i64 + 1)
+            .unwrap_or(1);
+        let group = (local - 1) / shown;
         let first = group * shown + 1;
-        let slot = (ws - first).max(0) as f32;
-        self.indicator_target = slot as f64;
-        // Snap every animated value to its target: a freshly spawned bar must
-        // not animate in from slot 0.
-        self.ind_lead.snap(slot);
-        self.ind_trail.snap(slot);
-        self.hover_lead.snap(slot);
-        self.hover_trail.snap(slot);
-        self.hover_alpha.snap(0.0);
-        self.occ = vec![maple_core::anim::Anim::new(0.0); shown as usize];
+        let slot = (local - first).max(0) as f32;
+        let anim = self.anim_for(&output);
+        anim.indicator_target = slot as f64;
+        anim.ind_lead.snap(slot);
+        anim.ind_trail.snap(slot);
+        anim.hover_lead.snap(slot);
+        anim.hover_trail.snap(slot);
+        anim.hover_alpha.snap(0.0);
+        anim.occ = vec![maple_core::anim::Anim::new(0.0); shown as usize];
         self.tray_visible = TRAY_VISIBLE;
         self.tray_open = false;
+        self.tray_reveal.snap(0.0);
+        self.tray_menu_reveal.snap(0.0);
+        if !self.tray_prefs_loaded {
+            let (pinned, unpinned, order) = load_tray_prefs();
+            self.tray_pinned = pinned;
+            self.tray_unpinned = unpinned;
+            self.tray_order = order;
+            self.tray_prefs_loaded = true;
+        }
         self.clock.reset();
     }
 
@@ -640,45 +1311,71 @@ impl Module for Bar {
         // Workspaces are grouped in blocks of `shown` (1-5, 6-10, ...) and the
         // group in view follows the active workspace. Taking the first `shown`
         // entries left the bar stuck on 1-5 when the user moved to 6 or 7.
-        let all_ids: Vec<i64> = if self.state.workspaces.is_empty() {
-            (1..=shown as i64).collect()
-        } else {
-            let mut ids: Vec<i64> = self.state
-                .workspaces
-                .iter()
-                .filter(|w| w.id > 0)
-                .map(|w| w.id)
-                .collect();
-            ids.sort_unstable();
-            ids
+        //
+        // Everything below is scoped to THIS surface's output. Hyprland gives
+        // every screen its own workspace ids (1-10 on the first output, 11-20
+        // on the second, and so on), but the user thinks in "space 1..10 on
+        // each screen". Listing the global ids made both bars show the same
+        // slots and the same app icons, so workspace 2 of the laptop and
+        // workspace 2 of the TV were indistinguishable. The output name comes
+        // from the surface, never from a hardcoded list, so any number of
+        // screens works.
+        let output = size.output_name();
+        if self.surface_output != output {
+            self.surface_output = output.to_string();
+        }
+        // Animation state of THIS screen. Every output owns its own followers,
+        // so a workspace change on one monitor never moves another's pill.
+        // A copy is taken because `draw` only reads these values and the
+        // borrow checker forbids holding a mutable reference into `self.anims`
+        // while the rest of the frame reads `self.state`.
+        self.anim_for(output);
+        let anim = self.anim_of(output).cloned().unwrap_or_default();
+        let on_this_output: Vec<Workspace> = self
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.id > 0 && (output.is_empty() || w.monitor == output))
+            .cloned()
+            .collect();
+
+        // Local slot number (1..=N) of every workspace on this output, in
+        // ascending id order. This is what the bar prints, so each screen
+        // always reads 1..10 regardless of the global ids behind them.
+        let mut local_ids: Vec<i64> = on_this_output.iter().map(|w| w.id).collect();
+        local_ids.sort_unstable();
+        let slot_of = |id: i64| -> Option<i64> {
+            local_ids.iter().position(|x| *x == id).map(|p| p as i64 + 1)
         };
 
+        // Active workspace of this output, as a local slot number.
+        let active_local = slot_of(self.active_on(output)).unwrap_or(1);
+
         // Block that contains the active workspace.
-        let group = ((self.state.active_workspace.max(1) - 1) / shown as i64) as i64;
+        let group = ((active_local.max(1) - 1) / shown as i64) as i64;
         let first = group * shown as i64 + 1;
         let last = first + shown as i64 - 1;
 
         // Always render exactly `shown` slots so the bar height is stable,
         // filling the gaps of the block whether or not they exist yet.
         let ws_list: Vec<Workspace> = (first..=last)
-            .map(|id| {
-                self.state
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == id)
+            .map(|slot| {
+                local_ids
+                    .get((slot - 1).max(0) as usize)
+                    .and_then(|id| on_this_output.iter().find(|w| w.id == *id))
                     .cloned()
                     .unwrap_or(Workspace {
-                        id,
-                        name: id.to_string(),
+                        id: 0,
+                        name: slot.to_string(),
                         active: false,
                         windows: 0,
                         classes: Vec::new(),
                         dominant: None,
                         dominant_title: None,
+                        monitor: output.to_string(),
                     })
             })
             .collect();
-        let _ = all_ids;
 
         self.ws_hits.clear();
 
@@ -723,7 +1420,7 @@ impl Module for Bar {
             // out smoothly and adjacent runs merge without any seam.
             let mut runs: Vec<(f64, f64)> = Vec::new();
             for (i, _) in kinds.iter().enumerate() {
-                let o = self
+                let o = anim
                     .occ
                     .get(i)
                     .map(|a| a.value_f64())
@@ -769,8 +1466,8 @@ impl Module for Bar {
             // liquid while the pill travels between two slots.
             let inset = theme.px(2.0);
             let thickness = (pill - inset * 2.0).max(1.0);
-            let lead = self.ind_lead.value_f64();
-            let trail = self.ind_trail.value_f64();
+            let lead = anim.ind_lead.value_f64();
+            let trail = anim.ind_trail.value_f64();
             let lo = lead.min(trail);
             let hi = lead.max(trail);
             let a_top = base_y + lo * slot_h + margin + inset;
@@ -792,10 +1489,10 @@ impl Module for Bar {
             // pointer is actually on gets it.
             let on_pointer_screen = self.pointer_output.is_empty()
                 || self.pointer_output == size.output_name();
-            let hover_alpha = self.hover_alpha.value_f64();
+            let hover_alpha = anim.hover_alpha.value_f64();
             if on_pointer_screen && hover_alpha > 0.002 {
-                let hlead = self.hover_lead.value_f64();
-                let htrail = self.hover_trail.value_f64();
+                let hlead = anim.hover_lead.value_f64();
+                let htrail = anim.hover_trail.value_f64();
                 let hlo = hlead.min(htrail);
                 let hhi = hlead.max(htrail);
                 let h_top = base_y + hlo * slot_h + margin + inset;
@@ -815,11 +1512,17 @@ impl Module for Bar {
 
         // ---- Workspace content: app icon or number, ON TOP of the runs ----
         for (idx, ws) in ws_list.iter().take(shown).enumerate() {
-            let active = ws.active || ws.id == self.state.active_workspace;
+            // The slot number the user sees is the LOCAL one (1..=N on this
+            // screen), not the global Hyprland id: the second output's
+            // workspaces are 11-20 internally but must read 1-10.
+            let slot_number = first + idx as i64;
+            let active = ws.id != 0 && ws.id == self.active_on(output);
             let cy = y + ws_button / 2.0;
 
             // Every workspace is clickable, including empty ones, so the user
-            // can switch to a fresh workspace from the bar.
+            // can switch to a fresh workspace from the bar. An empty slot has
+            // no id yet: clicking it asks the compositor for that workspace on
+            // this output, which is what `ws.id == 0` signals below.
             self.ws_hits.push((0.0, y, w, ws_button, ws.id));
 
             // Foreground must contrast with the run painted behind it:
@@ -869,7 +1572,7 @@ impl Module for Bar {
                     draw_icon(cr, theme, icon, theme.px(15.0), fg, 1.0, cx, cy);
                 }
             } else {
-                let label = ws.id.to_string();
+                let label = slot_number.to_string();
                 let (tw, th) = measure_text(&label, &theme.fonts.family.numbers, small, pango::Weight::Bold);
                 draw_text(
                     cr,
@@ -1159,23 +1862,31 @@ impl Module for Bar {
 
         // ---- Tray: background apps (Discord, Telegram, ZapZap…) ----
         //
-        // Windows-style overflow: only the first `TRAY_VISIBLE` icons stay on
-        // the bar; the rest live in a box that the chevron opens. The box is
-        // painted AFTER the strip so it floats over the bar instead of being
-        // clipped by it.
+        // Windows-style overflow: the bar keeps `TRAY_VISIBLE` icons and the
+        // rest live in a box the chevron opens. Dragging an icon out of the box
+        // pins it to the bar; dragging one from the bar into the box unpins it.
         self.tray_hits.clear();
         self.tray_box_hits.clear();
         self.tray_toggle_hit = None;
-        let tray_total = self.state.tray.len();
-        let tray_visible = self.tray_visible.min(tray_total);
-        let tray_overflow = tray_total > tray_visible;
+        self.tray_box_rect = None;
+        let (visible_idx, hidden_idx) = self.tray_layout();
+        // The tray panel (the "pestaña") exists whenever there is at least one
+        // tray item, even when every icon currently fits on the bar: it is the
+        // drop target you drag icons INTO, so it must be openable at all times.
+        let tray_panel = !self.state.tray.is_empty();
         let mut tray_anchor_y = by;
-        for (i, item) in self.state.tray.iter().take(tray_visible).enumerate() {
+        for (slot, i) in visible_idx.iter().enumerate() {
+            let item = &self.state.tray[*i];
             by -= theme.px(24.0);
             let hit = (0.0, by, w, theme.px(24.0));
             self.tray_hits.push((hit.0, hit.1, hit.2, hit.3, item.service.clone(), item.path.clone()));
-            let hovered = self.hovered == Some(TRAY_HIT_BASE + i);
-            if hovered {
+            let hovered = self.hovered == Some(TRAY_HIT_BASE + slot);
+            let dragging = self
+                .tray_drag
+                .as_ref()
+                .map(|d| d.key == item.key())
+                .unwrap_or(false);
+            if hovered || dragging {
                 let r = theme.px(11.0);
                 fill_rounded(
                     cr,
@@ -1187,31 +1898,13 @@ impl Module for Bar {
                     theme.colors.layer2_hover,
                 );
             }
-            // The SNI icon field is either a themed icon name or a file path.
-            let drawn = !item.icon.is_empty()
-                && maple_core::appicon::draw_icon_name(
-                    cr,
-                    &item.icon,
-                    theme.px(16.0),
-                    cx,
-                    by + theme.px(12.0),
-                    icon_color,
-                );
-            if !drawn {
-                draw_icon(
-                    cr,
-                    theme,
-                    "notifications",
-                    theme.px(16.0),
-                    icon_color,
-                    0.9,
-                    cx,
-                    by + theme.px(12.0),
-                );
+            // The dragged icon follows the pointer instead of staying in place.
+            if !dragging {
+                draw_tray_icon_at(cr, item, theme, theme.px(16.0), cx, by + theme.px(12.0), icon_color);
             }
         }
-        if tray_overflow {
-            // Chevron: opens the box with the hidden icons.
+        if tray_panel {
+            // Chevron: opens the tray panel with the icons that live in it.
             by -= theme.px(24.0);
             tray_anchor_y = by;
             let hit = (0.0, by, w, theme.px(24.0));
@@ -1289,22 +1982,52 @@ impl Module for Bar {
             );
         }
 
-        // ---- Tray overflow box (Windows-style) ----
+        // ---- Tray panel (Windows-style overflow) ----
         //
-        // Painted last so it floats over the strip: the surface is only as
-        // wide as the bar, so the box is drawn inside it, anchored to the
-        // chevron and growing upward. It lists the icons that did not fit on
-        // the bar, each with its app title.
-        if self.tray_open && tray_overflow {
-            let hidden: Vec<&TrayItem> = self.state.tray.iter().skip(tray_visible).collect();
-            let box_w = theme.px(TRAY_BOX_W).min(w - theme.px(4.0)).max(theme.px(60.0));
-            let box_x = (w - box_w).max(0.0);
-            let row_h = theme.px(TRAY_BOX_ROW);
+        // Painted last so it floats over the strip. The bar surface is always
+        // wide enough for it (see `surface_size_for`), so the panel grows to the
+        // RIGHT of the bar instead of being squeezed into the 46px column: the
+        // old code clamped it to the bar width, which left a 42px sliver where
+        // the app titles were clipped to nothing.
+        //
+        // It is drawn even when it holds no icons: it is the drop target you
+        // drag icons into, so it must exist to be able to drop on it.
+        let panel_reveal = self.tray_reveal.value_f64();
+        if tray_panel && (self.tray_open || panel_reveal > 0.001) && panel_reveal > 0.001 {
+            let hidden: Vec<&TrayItem> = hidden_idx.iter().map(|i| &self.state.tray[*i]).collect();
+            let cell = theme.px(TRAY_BOX_CELL);
             let pad = theme.px(TRAY_BOX_PAD);
-            let box_h = pad * 2.0 + row_h * hidden.len() as f64;
-            let box_y = (tray_anchor_y - box_h - theme.px(4.0)).max(theme.px(4.0));
+            // The matrix resizes itself to the number of programs: a square-ish
+            // grid (ceil(sqrt(n)) columns, capped at TRAY_BOX_COLS) so 1 icon
+            // gives a 1x1 cell, 4 give 2x2, 9 give 3x3, 16 give 4x4, and more
+            // than 16 keep 4 columns and grow downwards.
+            let cols = tray_grid_cols(hidden.len());
+            let rows = hidden.len().div_ceil(cols).max(1);
+            let box_w = pad * 2.0 + cell * cols as f64;
+            let box_h = pad * 2.0 + cell * rows as f64;
+            let box_x = w + theme.px(6.0);
+            // Anchored to the chevron and growing upward, clamped to the screen.
+            let box_y = (tray_anchor_y + theme.px(24.0) - box_h)
+                .min(h - box_h - theme.px(4.0))
+                .max(theme.px(4.0));
+            if self.tray_open {
+                self.tray_box_rect = Some((box_x, box_y, box_w, box_h));
+            }
             let radius = theme.rounding.normal as f64;
             let bg = theme.surface_for("bar", 2);
+            // Flow-style entrance: the panel unfolds out of the chevron. The
+            // scale is anchored at its bottom-left corner (right next to the
+            // chevron) so it grows away from the bar, and the whole card fades
+            // in with it. `panel_reveal` is driven by the shared animation
+            // engine, so the global animation speed scales it and disabling
+            // animations makes it snap open.
+            cr.save().ok();
+            let anchor_x = box_x;
+            let anchor_y = box_y + box_h;
+            cr.translate(anchor_x, anchor_y);
+            cr.scale(panel_reveal, panel_reveal);
+            cr.translate(-anchor_x, -anchor_y);
+            paint_shadow(cr, theme, box_x, box_y, box_w, box_h, radius, theme.px(10.0));
             fill_rounded(cr, box_x, box_y, box_w, box_h, radius, bg);
             stroke_rounded(
                 cr,
@@ -1316,75 +2039,168 @@ impl Module for Bar {
                 1.0,
                 theme.colors.outline_variant.with_alpha(0.35),
             );
-            let mut ry = box_y + pad;
-            for (i, item) in hidden.iter().enumerate() {
-                let hit = (box_x, ry, box_w, row_h);
-                self.tray_box_hits.push((
-                    hit.0,
-                    hit.1,
-                    hit.2,
-                    hit.3,
-                    item.service.clone(),
-                    item.path.clone(),
-                ));
-                if self.hovered == Some(TRAY_BOX_HIT_BASE + i) {
-                    fill_rounded(
-                        cr,
-                        box_x + theme.px(2.0),
-                        ry + theme.px(1.0),
-                        box_w - theme.px(4.0),
-                        row_h - theme.px(2.0),
-                        theme.rounding.small as f64,
-                        theme.colors.layer2_hover,
-                    );
-                }
-                let icon_cx = box_x + pad + theme.px(10.0);
-                let icon_cy = ry + row_h / 2.0;
-                let drawn = !item.icon.is_empty()
-                    && maple_core::appicon::draw_icon_name(
-                        cr,
-                        &item.icon,
-                        theme.px(16.0),
-                        icon_cx,
-                        icon_cy,
-                        icon_color,
-                    );
-                if !drawn {
-                    draw_icon(
-                        cr,
-                        theme,
-                        "notifications",
-                        theme.px(16.0),
-                        icon_color,
-                        0.9,
-                        icon_cx,
-                        icon_cy,
-                    );
-                }
-                let label = if item.title.is_empty() {
-                    item.service.rsplit('.').next().unwrap_or("app").to_string()
-                } else {
-                    item.title.clone()
-                };
-                let text_x = box_x + pad + theme.px(26.0);
-                let text_w = (box_x + box_w - pad - text_x).max(theme.px(20.0));
-                let (_, th) = measure_text(&label, &theme.fonts.family.main, smallest, pango::Weight::Normal);
+            // Windows-style: a grid of icons, no labels. The app name appears as
+            // a tooltip when the pointer rests on a cell.
+            let mut hovered_cell: Option<(usize, f64, f64)> = None;
+            if hidden.is_empty() {
+                // Empty panel: it is still a drop target, so say so.
+                let hint = "Arrastra iconos aquí";
+                let (hw2, hh2) = measure_text(
+                    hint,
+                    &theme.fonts.family.main,
+                    smallest,
+                    pango::Weight::Normal,
+                );
                 draw_text(
                     cr,
-                    &label,
+                    hint,
                     &theme.fonts.family.main,
                     smallest,
                     pango::Weight::Normal,
                     icon_color,
-                    1.0,
-                    text_x,
-                    icon_cy - th / 2.0,
-                    Some(text_w),
+                    0.6,
+                    box_x + (box_w - hw2) / 2.0,
+                    box_y + (box_h - hh2) / 2.0,
+                    Some(box_w - pad * 2.0),
                     true,
                 );
-                ry += row_h;
             }
+            // While dragging an icon from the bar, the panel is the drop target:
+            // outline it so the user sees where the icon will land.
+            if self
+                .tray_drag
+                .as_ref()
+                .map(|d| !d.from_box)
+                .unwrap_or(false)
+            {
+                stroke_rounded(
+                    cr,
+                    box_x,
+                    box_y,
+                    box_w,
+                    box_h,
+                    radius,
+                    2.0,
+                    theme.colors.primary,
+                );
+            }
+            for (i, item) in hidden.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let cx0 = box_x + pad + cell * col as f64;
+                let cy0 = box_y + pad + cell * row as f64;
+                self.tray_box_hits.push((
+                    cx0,
+                    cy0,
+                    cell,
+                    cell,
+                    item.service.clone(),
+                    item.path.clone(),
+                ));
+                let dragging = self
+                    .tray_drag
+                    .as_ref()
+                    .map(|d| d.key == item.key())
+                    .unwrap_or(false);
+                let hovered = self.hovered == Some(TRAY_BOX_HIT_BASE + i);
+                if hovered || dragging {
+                    fill_rounded(
+                        cr,
+                        cx0 + theme.px(2.0),
+                        cy0 + theme.px(2.0),
+                        cell - theme.px(4.0),
+                        cell - theme.px(4.0),
+                        theme.rounding.small as f64,
+                        theme.colors.layer2_hover,
+                    );
+                }
+                if hovered {
+                    hovered_cell = Some((i, cx0, cy0));
+                }
+                if !dragging {
+                    draw_tray_icon_at(
+                        cr,
+                        item,
+                        theme,
+                        theme.px(20.0),
+                        cx0 + cell / 2.0,
+                        cy0 + cell / 2.0,
+                        icon_color,
+                    );
+                }
+            }
+            // Tooltip with the app name, next to the hovered cell.
+            if let Some((i, _, cy0)) = hovered_cell {
+                if let Some(item) = hidden.get(i) {
+                    let label = item.label();
+                    let (tw, th) = measure_text(
+                        &label,
+                        &theme.fonts.family.main,
+                        smallest,
+                        pango::Weight::Normal,
+                    );
+                    let tip_pad = theme.px(8.0);
+                    let tip_max = theme.px(TRAY_TIP_W);
+                    let tip_w = tw.min(tip_max) + tip_pad * 2.0;
+                    let tip_h = th + theme.px(8.0);
+                    let tip_x = (box_x + box_w + theme.px(6.0))
+                        .min(size.width as f64 - tip_w - theme.px(4.0))
+                        .max(0.0);
+                    let tip_y = (cy0 + cell / 2.0 - tip_h / 2.0)
+                        .min(size.height as f64 - tip_h - theme.px(4.0))
+                        .max(theme.px(4.0));
+                    paint_shadow(
+                        cr,
+                        theme,
+                        tip_x,
+                        tip_y,
+                        tip_w,
+                        tip_h,
+                        theme.rounding.small as f64,
+                        theme.px(6.0),
+                    );
+                    fill_rounded(
+                        cr,
+                        tip_x,
+                        tip_y,
+                        tip_w,
+                        tip_h,
+                        theme.rounding.small as f64,
+                        theme.surface_for("bar", 3),
+                    );
+                    stroke_rounded(
+                        cr,
+                        tip_x,
+                        tip_y,
+                        tip_w,
+                        tip_h,
+                        theme.rounding.small as f64,
+                        1.0,
+                        theme.colors.outline_variant.with_alpha(0.35),
+                    );
+                    draw_text(
+                        cr,
+                        &label,
+                        &theme.fonts.family.main,
+                        smallest,
+                        pango::Weight::Normal,
+                        icon_color,
+                        1.0,
+                        tip_x + tip_pad,
+                        tip_y + theme.px(4.0),
+                        Some(tip_max),
+                        true,
+                    );
+                }
+            }
+            cr.restore().ok();
         }
+
+        // ---- Tray context menu (right click) ----
+        self.draw_tray_menu(cr, theme, size);
+
+        // ---- Dragged tray icon ----
+        self.draw_tray_drag(cr, theme);
 
         // ---- Calendar popover ----
         //
@@ -1689,7 +2505,7 @@ impl Bar {
 }
 
 impl Bar {
-    fn handle_event(&mut self, ev: ModuleEvent, _theme: &Theme) -> Flow {
+    fn handle_event(&mut self, ev: ModuleEvent, theme: &Theme) -> Flow {
         match ev {
             ModuleEvent::Tick => {
                 // Clock only changes once a minute; only touch it then.
@@ -1711,6 +2527,14 @@ impl Bar {
                 }
                 // The calendar popover's reveal is driven by the same engine.
                 if self.calendar_reveal.advance(dt) {
+                    dirty = true;
+                }
+                // The tray panel and its context menu animate with the same
+                // engine, so they follow the global animation speed too.
+                if self.tray_reveal.advance(dt) {
+                    dirty = true;
+                }
+                if self.tray_menu_reveal.advance(dt) {
                     dirty = true;
                 }
                 // Hover dwell on the resource zone: open the popup after a
@@ -1735,6 +2559,30 @@ impl Bar {
                 }
             }
             ModuleEvent::Bus(msg) => match msg.topic.as_str() {
+                "hyprland.monitors" => {
+                    // One active workspace PER OUTPUT. `activeworkspace` only
+                    // reports the focused monitor, so this is the only source
+                    // that tells every screen which of its own workspaces is
+                    // the active one.
+                    if let Some(arr) = msg.payload.as_array() {
+                        for m in arr {
+                            let name = m["name"].as_str().unwrap_or("");
+                            let ws = m["activeWorkspace"]["id"].as_i64().unwrap_or(0);
+                            if !name.is_empty() && ws > 0 {
+                                self.state.active_by_output.insert(name.to_string(), ws);
+                            }
+                        }
+                        // Re-place every indicator now that the per-output
+                        // active workspace is known.
+                        let outputs: Vec<String> =
+                            self.state.active_by_output.keys().cloned().collect();
+                        for output in outputs {
+                            let ws = self.state.active_by_output[&output];
+                            self.place_indicator(&output, ws);
+                        }
+                    }
+                    Flow::Redraw
+                }
                 "hyprland.workspaces" => {
                     if let Some(arr) = msg.payload.as_array() {
                         self.state.workspaces = arr
@@ -1748,17 +2596,41 @@ impl Bar {
                                 let classes = prev.map(|w| w.classes.clone()).unwrap_or_default();
                                 let dominant = prev.and_then(|w| w.dominant.clone());
                                 let dominant_title = prev.and_then(|w| w.dominant_title.clone());
+                                let monitor = v["monitor"].as_str().unwrap_or("").to_string();
                                 Workspace {
                                     id,
                                     name: v["name"].as_str().unwrap_or("").to_string(),
-                                    active: id == self.state.active_workspace,
+                                    // `active` is per output: the global
+                                    // `active_workspace` only describes the
+                                    // focused monitor, so it must not decide
+                                    // which dot is painted on the other screen.
+                                    active: self
+                                        .state
+                                        .active_by_output
+                                        .get(&monitor)
+                                        .map(|a| *a == id)
+                                        .unwrap_or(id == self.state.active_workspace),
                                     windows: classes.len() as u8,
                                     classes,
                                     dominant,
                                     dominant_title,
+                                    monitor,
                                 }
                             })
                             .collect();
+                        // The snapshot can arrive AFTER `activeworkspace`, and
+                        // the indicator needs the workspace list to resolve its
+                        // local slot. Re-place every output's indicator so the
+                        // pill lands on the right slot instead of staying on 1.
+                        let known: Vec<(String, i64)> = self
+                            .state
+                            .active_by_output
+                            .iter()
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect();
+                        for (output, ws) in known {
+                            self.place_indicator(&output, ws);
+                        }
                     }
                     Flow::Redraw
                 }
@@ -1894,10 +2766,28 @@ impl Bar {
                                     path: i["path"].as_str().unwrap_or("").to_string(),
                                     title: i["title"].as_str().unwrap_or("").to_string(),
                                     icon: i["icon"].as_str().unwrap_or("").to_string(),
+                                    pixmap: i["pixmap"].as_str().unwrap_or("").to_string(),
+                                    mono: i["mono"].as_bool().unwrap_or(false),
+                                    id: i["id"].as_str().unwrap_or("").to_string(),
+                                    status: i["status"].as_str().unwrap_or("").to_string(),
+                                    menu: i["menu"].as_str().unwrap_or("").to_string(),
+                                    pid: i["pid"].as_i64().unwrap_or(0) as i32,
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // A menu or a drag that points at an item which is gone
+                    // must not keep the bar stuck in that state.
+                    if let Some(menu) = &self.tray_menu {
+                        if !self.state.tray.iter().any(|i| i.key() == menu.key) {
+                            self.tray_menu = None;
+                        }
+                    }
+                    if let Some(drag) = &self.tray_drag {
+                        if !self.state.tray.iter().any(|i| i.key() == drag.key) {
+                            self.tray_drag = None;
+                        }
+                    }
                     Flow::Redraw
                 }
                 "hyprland.fullscreen" => {
@@ -1914,14 +2804,34 @@ impl Bar {
                         self.state.fullscreen = active;
                         self.state.fullscreen_monitors = monitors;
                         // The exclusive zone changes, so the runtime must
-                        // re-apply the surface geometry.
-                        return Flow::Redraw;
+                        // re-apply the surface geometry. `Redraw` alone never
+                        // called `apply_geometry`, so the bar kept reserving
+                        // its 36px column (and the compositor kept shrinking
+                        // the game's work area) even while hidden.
+                        return Flow::Resize;
                     }
                     Flow::Idle
                 }
                 _ => Flow::Idle,
             },
             ModuleEvent::PointerPress(1, x, y) => {
+                // The tray context menu sits on top of everything: a click on a
+                // row runs it, a click anywhere else just dismisses it.
+                if self.tray_menu.is_some() {
+                    if let Some((_, _, _, _, action)) = self
+                        .tray_menu_rows
+                        .iter()
+                        .find(|(rx, ry, rw, rh, _)| {
+                            x >= *rx && x <= rx + rw && y >= *ry && y <= ry + rh
+                        })
+                        .cloned()
+                    {
+                        self.fire_tray_menu(action);
+                    } else {
+                        self.tray_menu = None;
+                    }
+                    return Flow::Redraw;
+                }
                 // Calendar popover rows come first: while it is open it sits on
                 // top of everything else in the surface.
                 if self.calendar_open {
@@ -1944,35 +2854,38 @@ impl Bar {
                         return Flow::Redraw;
                     }
                 }
-                // Tray icon inside the open overflow box: activate the app.
+                // Tray icon inside the open overflow box: a press starts a
+                // potential drag. The release decides: no movement means a
+                // click (activate the app), movement means a drag (drop it on
+                // the bar to pin it).
                 if let Some((_, _, _, _, service, path)) = self
                     .tray_box_hits
                     .iter()
                     .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
                     .cloned()
                 {
-                    activate_tray_item(&service, &path);
-                    self.tray_open = false;
-                    return Flow::Redraw;
+                    let key = format!("{service}{path}");
+                    self.tray_press = Some((key, x, y, true));
+                    return Flow::Idle;
                 }
                 // Chevron: open/close the overflow box.
                 if let Some((hx, hy, hw, hh)) = self.tray_toggle_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
-                        self.tray_open = !self.tray_open;
+                        let open = !self.tray_open;
+                        self.set_tray_open(open, theme);
                         return Flow::Redraw;
                     }
                 }
-                // Tray icon: activate the background app (StatusNotifierItem
-                // `Activate`), which is how Discord/Telegram/ZapZap raise their
-                // window from the tray.
+                // Tray icon on the bar: same press/drag/click logic as the box.
                 if let Some((_, _, _, _, service, path)) = self
                     .tray_hits
                     .iter()
                     .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
                     .cloned()
                 {
-                    activate_tray_item(&service, &path);
-                    return Flow::Redraw;
+                    let key = format!("{service}{path}");
+                    self.tray_press = Some((key, x, y, false));
+                    return Flow::Idle;
                 }
                 // Resource ring: open the detailed panel next to the bar.
                 if let Some((hx, hy, hw, hh)) = self.resources_hit {
@@ -2001,13 +2914,112 @@ impl Bar {
                     // This Hyprland runs a Lua config, so the legacy
                     // `dispatch workspace N` syntax fails to parse. The Lua
                     // form `hl.dsp.focus({workspace=N})` is the one that works.
+                    //
+                    // An empty slot has no id yet (`ws_id == 0`): the bar
+                    // records the LOCAL slot number instead, and the workspace
+                    // is created on this surface's output. Focusing a bare
+                    // number would land on whichever screen owns that global
+                    // id, which is the wrong one on a multi-monitor setup.
+                    let target = if ws_id > 0 {
+                        ws_id.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let code = if target.is_empty() {
+                        // `ws_hits` stores 0 for a slot that does not exist
+                        // yet; the slot number is recovered from the hit rect
+                        // order, which matches the visible block.
+                        let slot = self
+                            .ws_hits
+                            .iter()
+                            .position(|(hx, hy, hw, hh, id)| {
+                                *id == 0 && x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh
+                            })
+                            .map(|p| p as i64 + 1)
+                            .unwrap_or(1);
+                        let shown = self.config.workspaces.shown.max(1) as i64;
+                        let group = ((self.active_on(&self.surface_output).max(1) - 1) / shown) as i64;
+                        let first = group * shown + 1;
+                        let local = first + slot - 1;
+                        // `relative` keeps the workspace on the focused
+                        // monitor, so the new one is created on this screen.
+                        format!("hl.dsp.focus({{workspace={local}, relative=false}})")
+                    } else {
+                        format!("hl.dsp.focus({{workspace={target}}})")
+                    };
                     let _ = std::process::Command::new("hyprctl")
-                        .args([
-                            "dispatch",
-                            &format!("hl.dsp.focus({{workspace={ws_id}}})"),
-                        ])
+                        .args(["dispatch", &code])
                         .output();
                     return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::PointerPress(3, x, y) => {
+                // Right click on a tray icon: open its context menu (open,
+                // close the window, quit, pin/unpin), like Windows does.
+                if let Some((hx, hy, hw, hh, service, path)) = self
+                    .tray_box_hits
+                    .iter()
+                    .chain(self.tray_hits.iter())
+                    .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
+                    .cloned()
+                {
+                    self.open_tray_menu(&service, &path, (hx, hy, hw, hh), theme);
+                    return Flow::Redraw;
+                }
+                if self.tray_menu.is_some() {
+                    self.tray_menu = None;
+                    return Flow::Redraw;
+                }
+                Flow::Idle
+            }
+            ModuleEvent::PointerRelease(1, x, y) => {
+                // Finish a tray drag: dropping the icon on the bar pins it,
+                // dropping it inside the box unpins it, anywhere else cancels.
+                if let Some(drag) = self.tray_drag.take() {
+                    let bar_w = theme.px(theme.sizes.vertical_bar_width as f64);
+                    let over_bar = x < bar_w;
+                    let over_box = self
+                        .tray_box_rect
+                        .map(|(bx, by, bw, bh)| {
+                            x >= bx && x <= bx + bw && y >= by && y <= by + bh
+                        })
+                        .unwrap_or(false);
+                    if over_bar && drag.from_box {
+                        self.pin_tray(&drag.key);
+                    } else if over_box && !drag.from_box {
+                        self.unpin_tray(&drag.key);
+                    } else if over_box && drag.from_box {
+                        // Free reorganisation inside the matrix: dropping the
+                        // icon on another cell swaps their places.
+                        if let Some((_, _, _, _, service, path)) = self
+                            .tray_box_hits
+                            .iter()
+                            .find(|(hx, hy, hw, hh, _, _)| {
+                                x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh
+                            })
+                            .cloned()
+                        {
+                            let target = format!("{service}{path}");
+                            self.reorder_tray(&drag.key, &target);
+                        }
+                    }
+                    self.tray_press = None;
+                    return Flow::Redraw;
+                }
+                // No drag: the press was a plain click, so activate the app
+                // (StatusNotifierItem `Activate`), which is how Discord,
+                // Telegram and ZapZap raise their window from the tray.
+                if let Some((key, px, py, from_box)) = self.tray_press.take() {
+                    if (x - px).abs() <= TRAY_DRAG_THRESHOLD && (y - py).abs() <= TRAY_DRAG_THRESHOLD {
+                        if let Some(item) = self.state.tray.iter().find(|i| i.key() == key) {
+                            activate_tray_item(&item.service, &item.path);
+                        }
+                        if from_box {
+                            self.set_tray_open(false, theme);
+                        }
+                        return Flow::Redraw;
+                    }
                 }
                 Flow::Idle
             }
@@ -2020,6 +3032,50 @@ impl Bar {
                 Flow::Idle
             }
             ModuleEvent::PointerMove(x, y) => {
+                // Dragging a tray icon: the ghost follows the pointer and the
+                // drop target (bar or box) is highlighted by the draw pass.
+                if let Some((key, px, py, from_box)) = self.tray_press.clone() {
+                    if self.tray_drag.is_none()
+                        && ((x - px).abs() > TRAY_DRAG_THRESHOLD
+                            || (y - py).abs() > TRAY_DRAG_THRESHOLD)
+                    {
+                        if let Some(item) = self.state.tray.iter().find(|i| i.key() == key).cloned() {
+                            self.tray_drag = Some(TrayDrag {
+                                key: item.key(),
+                                service: item.service.clone(),
+                                path: item.path.clone(),
+                                title: item.label(),
+                                icon: item.icon_source().to_string(),
+                                mono: item.mono,
+                                from_box,
+                                x,
+                                y,
+                            });
+                            self.tray_menu = None;
+                            // Dragging an icon off the bar: open the tray panel
+                            // so there is a drop target to move it into.
+                            if !from_box {
+                                self.set_tray_open(true, theme);
+                            }
+                        }
+                    }
+                }
+                if let Some(drag) = self.tray_drag.as_mut() {
+                    drag.x = x;
+                    drag.y = y;
+                    return Flow::Redraw;
+                }
+                // Context menu rows.
+                for (i, (hx, hy, hw, hh, _)) in self.tray_menu_rows.iter().enumerate() {
+                    if x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh {
+                        let idx = TRAY_MENU_HIT_BASE + i;
+                        if self.hovered != Some(idx) {
+                            self.hovered = Some(idx);
+                            return Flow::Redraw;
+                        }
+                        return Flow::Idle;
+                    }
+                }
                 // Clock hover: the whole time block highlights.
                 if let Some((hx, hy, hw, hh)) = self.clock_hit {
                     if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
@@ -2111,14 +3167,22 @@ impl Bar {
                 if idx != self.hovered {
                     self.hovered = idx;
                     // The hover overlay fades in over a workspace and out when
-                    // the pointer leaves it, like end4-pC's StateLayer.
-                    self.hover_alpha.to(if idx.is_some() { 1.0 } else { 0.0 }, 120);
+                    // the pointer leaves it, like end4-pC's StateLayer. It is
+                    // applied to the output the pointer is on, so hovering one
+                    // screen never lights up the other.
+                    let output = if self.pointer_output.is_empty() {
+                        self.surface_output.clone()
+                    } else {
+                        self.pointer_output.clone()
+                    };
+                    let anim = self.anim_for(&output);
+                    anim.hover_alpha.to(if idx.is_some() { 1.0 } else { 0.0 }, 120);
                     // The hover pill follows the pointer with the same
                     // lead/trail pair as the active indicator.
                     if let Some(i) = idx {
                         let slot = i as f32;
-                        self.hover_lead.to(slot, 100);
-                        self.hover_trail.to(slot, 300);
+                        anim.hover_lead.to(slot, 100);
+                        anim.hover_trail.to(slot, 300);
                     }
                     Flow::Redraw
                 } else {
@@ -2128,7 +3192,12 @@ impl Bar {
             ModuleEvent::PointerLeave => {
                 if self.hovered.is_some() {
                     self.hovered = None;
-                    self.hover_alpha.to(0.0, 120);
+                    let output = if self.pointer_output.is_empty() {
+                        self.surface_output.clone()
+                    } else {
+                        self.pointer_output.clone()
+                    };
+                    self.anim_for(&output).hover_alpha.to(0.0, 120);
                     Flow::Redraw
                 } else {
                     Flow::Idle
@@ -2148,6 +3217,137 @@ fn toggle_module(name: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+/// Number of columns of the tray matrix for `n` icons.
+///
+/// Square-ish and self-sizing: 1 icon -> 1 column, 4 -> 2, 9 -> 3, 16+ -> 4.
+fn tray_grid_cols(n: usize) -> usize {
+    if n <= 1 {
+        return 1;
+    }
+    let mut cols = 1usize;
+    while cols * cols < n && cols < TRAY_BOX_COLS {
+        cols += 1;
+    }
+    cols
+}
+
+/// Paint one tray icon: the themed `IconName` when the app ships one, the
+/// `IconPixmap` PNG otherwise. Monochrome pixmaps are tinted so they stay
+/// visible on a light bar.
+fn draw_tray_icon_at(
+    cr: &Context,
+    item: &TrayItem,
+    theme: &Theme,
+    size: f64,
+    cx: f64,
+    cy: f64,
+    tint: maple_theme::Rgba,
+) -> bool {
+    let source = item.icon_source();
+    let drawn = !source.is_empty()
+        && maple_core::appicon::draw_tray_icon(cr, source, item.mono, size, cx, cy, tint);
+    if !drawn {
+        draw_icon(cr, theme, "notifications", size, tint, 0.9, cx, cy);
+    }
+    drawn
+}
+
+/// Where the pin/unpin choices of the tray are stored.
+///
+/// `MAPLE_TRAY_PREFS` overrides it so tests never touch the real config.
+fn tray_prefs_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("MAPLE_TRAY_PREFS") {
+        return std::path::PathBuf::from(p);
+    }
+    maple_config::config_dir().join("maple-shell/tray.json")
+}
+
+/// Read the pinned/unpinned tray keys from disk.
+fn load_tray_prefs() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let empty = (Vec::new(), Vec::new(), Vec::new());
+    let Ok(text) = std::fs::read_to_string(tray_prefs_path()) else {
+        return empty;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return empty;
+    };
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (list("pinned"), list("unpinned"), list("order"))
+}
+
+/// Persist the pinned/unpinned tray keys and the icon order.
+fn save_tray_prefs(pinned: &[String], unpinned: &[String], order: &[String]) {
+    let path = tray_prefs_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let v = serde_json::json!({ "pinned": pinned, "unpinned": unpinned, "order": order });
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Close every window that belongs to a tray item.
+///
+/// Matched by PID first (the bus name owner is the app itself), then by class
+/// and title, because some apps (Chrome, Electron) run their tray icon in a
+/// helper process whose PID differs from the window's.
+fn close_tray_windows(item: &TrayItem) {
+    let Ok(out) = std::process::Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+    else {
+        return;
+    };
+    let Ok(clients) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return;
+    };
+    let Some(list) = clients.as_array() else { return };
+    let needles: Vec<String> = [item.id.clone(), item.title.clone(), item.service.clone()]
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .filter(|s| s.len() >= 3)
+        .collect();
+    for c in list {
+        let pid = c["pid"].as_i64().unwrap_or(0) as i32;
+        let class = c["class"].as_str().unwrap_or("").to_lowercase();
+        let title = c["title"].as_str().unwrap_or("").to_lowercase();
+        let by_pid = item.pid > 0 && pid == item.pid;
+        let by_name = needles.iter().any(|n| {
+            class.contains(n.as_str()) || title.contains(n.as_str()) || n.contains(&class) && class.len() >= 3
+        });
+        if !by_pid && !by_name {
+            continue;
+        }
+        if let Some(addr) = c["address"].as_str() {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "closewindow", &format!("address:{addr}")])
+                .output();
+        }
+    }
+}
+
+/// Quit a tray app: SIGTERM to the process that owns its bus name, then close
+/// its windows as a fallback for items whose PID is unknown.
+fn quit_tray_item(item: &TrayItem) {
+    if item.pid > 0 {
+        // SIGTERM lets the app run its own shutdown path, so it saves state and
+        // removes its tray icon cleanly instead of leaving a ghost behind.
+        unsafe {
+            libc::kill(item.pid, libc::SIGTERM);
+        }
+    }
+    close_tray_windows(item);
 }
 
 /// Ask a StatusNotifierItem to activate itself over D-Bus.
@@ -2247,37 +3447,49 @@ mod tests {
     fn indicator_follows_the_active_workspace_from_either_event() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
+        bar.surface_output = "eDP-1".into();
+        // The indicator is driven by the LOCAL slot number of this output, so
+        // the workspaces it can point at must exist in the snapshot.
+        bar.state.workspaces = (1..=5)
+            .map(|id| Workspace {
+                id,
+                name: id.to_string(),
+                monitor: "eDP-1".into(),
+                ..Default::default()
+            })
+            .collect();
         bar.state.active_workspace = 1;
-        bar.ind_lead.snap(0.0);
-        bar.ind_trail.snap(0.0);
-        bar.indicator_target = 0.0;
+        bar.anim_for("eDP-1").ind_lead.snap(0.0);
+        bar.anim_for("eDP-1").ind_trail.snap(0.0);
+        bar.anim_for("eDP-1").indicator_target = 0.0;
 
         // `activewindow` arrives first and reports workspace 3.
         bar.set_active_workspace(3);
         assert_eq!(bar.state.active_workspace, 3);
+        let target = bar.anim_of("eDP-1").unwrap().indicator_target;
         assert!(
-            (bar.indicator_target - 2.0).abs() < 0.001,
-            "the indicator must head for slot 2, got {}",
-            bar.indicator_target
+            (target - 2.0).abs() < 0.001,
+            "the indicator must head for slot 2, got {target}"
         );
 
         // The later `activeworkspace` for the same id must not undo it.
         bar.set_active_workspace(3);
-        assert!((bar.indicator_target - 2.0).abs() < 0.001);
+        assert!((bar.anim_of("eDP-1").unwrap().indicator_target - 2.0).abs() < 0.001);
 
         // And it must actually settle there.
         for _ in 0..400 {
             bar.animate(0.016);
         }
+        let anim = bar.anim_of("eDP-1").unwrap();
         assert!(
-            (bar.ind_lead.value() - 2.0).abs() < 0.01,
+            (anim.ind_lead.value() - 2.0).abs() < 0.01,
             "lead did not settle on the new slot: {}",
-            bar.ind_lead.value()
+            anim.ind_lead.value()
         );
         assert!(
-            (bar.ind_trail.value() - 2.0).abs() < 0.01,
+            (anim.ind_trail.value() - 2.0).abs() < 0.01,
             "trail did not settle on the new slot: {}",
-            bar.ind_trail.value()
+            anim.ind_trail.value()
         );
     }
 
@@ -2289,16 +3501,18 @@ mod tests {
     fn indicator_stretches_while_travelling() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.ind_lead.snap(0.0);
-        bar.ind_trail.snap(0.0);
-        bar.ind_lead.to(3.0, 100);
-        bar.ind_trail.to(3.0, 300);
+        let anim = bar.anim_for("eDP-1");
+        anim.ind_lead.snap(0.0);
+        anim.ind_trail.snap(0.0);
+        anim.ind_lead.to(3.0, 100);
+        anim.ind_trail.to(3.0, 300);
 
         // Halfway through the motion the two edges must be apart.
         let mut max_gap: f32 = 0.0;
         for _ in 0..20 {
             bar.animate(0.016);
-            max_gap = max_gap.max((bar.ind_lead.value() - bar.ind_trail.value()).abs());
+            let a = bar.anim_of("eDP-1").unwrap();
+            max_gap = max_gap.max((a.ind_lead.value() - a.ind_trail.value()).abs());
         }
         assert!(
             max_gap > 0.5,
@@ -2309,15 +3523,16 @@ mod tests {
         for _ in 0..400 {
             bar.animate(0.016);
         }
+        let anim = bar.anim_of("eDP-1").unwrap();
         assert!(
-            (bar.ind_lead.value() - 3.0).abs() < 0.01,
+            (anim.ind_lead.value() - 3.0).abs() < 0.01,
             "lead did not settle: {}",
-            bar.ind_lead.value()
+            anim.ind_lead.value()
         );
         assert!(
-            (bar.ind_trail.value() - 3.0).abs() < 0.01,
+            (anim.ind_trail.value() - 3.0).abs() < 0.01,
             "trail did not settle: {}",
-            bar.ind_trail.value()
+            anim.ind_trail.value()
         );
     }
 
@@ -2327,35 +3542,37 @@ mod tests {
     fn animation_is_frame_rate_independent() {
         let mut a = Bar::new();
         a.config.workspaces.shown = 5;
-        a.ind_lead.snap(0.0);
-        a.ind_trail.snap(0.0);
-        a.ind_lead.to(2.0, 100);
-        a.ind_trail.to(2.0, 300);
+        a.anim_for("eDP-1").ind_lead.snap(0.0);
+        a.anim_for("eDP-1").ind_trail.snap(0.0);
+        a.anim_for("eDP-1").ind_lead.to(2.0, 100);
+        a.anim_for("eDP-1").ind_trail.to(2.0, 300);
         for _ in 0..60 {
             a.animate(0.016);
         }
 
         let mut b = Bar::new();
         b.config.workspaces.shown = 5;
-        b.ind_lead.snap(0.0);
-        b.ind_trail.snap(0.0);
-        b.ind_lead.to(2.0, 100);
-        b.ind_trail.to(2.0, 300);
+        b.anim_for("eDP-1").ind_lead.snap(0.0);
+        b.anim_for("eDP-1").ind_trail.snap(0.0);
+        b.anim_for("eDP-1").ind_lead.to(2.0, 100);
+        b.anim_for("eDP-1").ind_trail.to(2.0, 300);
         for _ in 0..120 {
             b.animate(0.008);
         }
 
+        let av = a.anim_of("eDP-1").unwrap();
+        let bv = b.anim_of("eDP-1").unwrap();
         assert!(
-            (a.ind_lead.value() - b.ind_lead.value()).abs() < 0.02,
+            (av.ind_lead.value() - bv.ind_lead.value()).abs() < 0.02,
             "60 Hz and 120 Hz diverged: {} vs {}",
-            a.ind_lead.value(),
-            b.ind_lead.value()
+            av.ind_lead.value(),
+            bv.ind_lead.value()
         );
         assert!(
-            (a.ind_trail.value() - b.ind_trail.value()).abs() < 0.02,
+            (av.ind_trail.value() - bv.ind_trail.value()).abs() < 0.02,
             "60 Hz and 120 Hz diverged: {} vs {}",
-            a.ind_trail.value(),
-            b.ind_trail.value()
+            av.ind_trail.value(),
+            bv.ind_trail.value()
         );
     }
 
@@ -2364,19 +3581,16 @@ mod tests {
     fn hover_overlay_fades() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.hover_alpha.snap(0.0);
-        bar.hover_alpha.to(1.0, 120);
+        bar.anim_for("eDP-1").hover_alpha.snap(0.0);
+        bar.anim_for("eDP-1").hover_alpha.to(1.0, 120);
         bar.animate(0.016);
-        let mid = bar.hover_alpha.value();
+        let mid = bar.anim_of("eDP-1").unwrap().hover_alpha.value();
         assert!(mid > 0.0 && mid < 1.0, "hover must fade in, got {mid}");
         for _ in 0..200 {
             bar.animate(0.016);
         }
-        assert!(
-            (bar.hover_alpha.value() - 1.0).abs() < 0.01,
-            "hover did not reach 1: {}",
-            bar.hover_alpha.value()
-        );
+        let v = bar.anim_of("eDP-1").unwrap().hover_alpha.value();
+        assert!((v - 1.0).abs() < 0.01, "hover did not reach 1: {v}");
     }
 
     /// Occupancy drives the merged runs, so it must interpolate too.
@@ -2384,7 +3598,6 @@ mod tests {
     fn occupancy_interpolates() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
-        bar.occ = vec![maple_core::anim::Anim::new(0.0); 5];
         bar.state.workspaces = vec![Workspace {
             id: 1,
             name: "1".into(),
@@ -2393,18 +3606,17 @@ mod tests {
             classes: vec!["kitty".into()],
             dominant: Some("kitty".into()),
             dominant_title: None,
+            monitor: "eDP-1".into(),
         }];
+        bar.anim_for("eDP-1");
         bar.animate(0.016);
-        let mid = bar.occ[0].value();
+        let mid = bar.anim_of("eDP-1").unwrap().occ[0].value();
         assert!(mid > 0.0 && mid < 1.0, "occupancy must interpolate, got {mid}");
         for _ in 0..200 {
             bar.animate(0.016);
         }
-        assert!(
-            (bar.occ[0].value() - 1.0).abs() < 0.01,
-            "occupancy did not settle: {}",
-            bar.occ[0].value()
-        );
+        let v = bar.anim_of("eDP-1").unwrap().occ[0].value();
+        assert!((v - 1.0).abs() < 0.01, "occupancy did not settle: {v}");
     }
 
     /// A fullscreen window hides the bar ONLY on its own monitor.
@@ -2417,6 +3629,279 @@ mod tests {
         assert!(!bar.hidden_on("eDP-1"), "the other monitor must keep its bar");
         // No output name (single-surface fallback) keeps the old global rule.
         assert!(bar.hidden_on(""));
+    }
+
+    /// Two outputs, each with its own workspaces. Hyprland numbers them
+    /// globally (1-10 on the first, 11-20 on the second), but every bar must
+    /// read 1..10 and list only its own screen's workspaces and app icons.
+    fn two_output_bar() -> Bar {
+        let mut bar = Bar::new();
+        bar.state.workspaces = vec![
+            Workspace {
+                id: 2,
+                name: "2".into(),
+                monitor: "eDP-1".into(),
+                classes: vec!["vivaldi-stable".into()],
+                dominant: Some("vivaldi-stable".into()),
+                ..Default::default()
+            },
+            Workspace {
+                id: 11,
+                name: "1".into(),
+                monitor: "HDMI-A-1".into(),
+                classes: vec!["mpv".into()],
+                dominant: Some("mpv".into()),
+                ..Default::default()
+            },
+            Workspace {
+                id: 12,
+                name: "2".into(),
+                monitor: "HDMI-A-1".into(),
+                classes: vec!["firefox".into()],
+                dominant: Some("firefox".into()),
+                ..Default::default()
+            },
+        ];
+        bar
+    }
+
+    /// The regression the user reported: "las animaciones quieren saltar del
+    /// espacio 1 de la pantalla 1 al espacio 3 de la pantalla 2".
+    /// The regression the user reported: "el punto azul del espacio activo no
+    /// es independiente: el espacio 1 de la pantalla 1 está pintado pero no hay
+    /// nada activo, y en la pantalla 2 el espacio 1 no está pintado".
+    ///
+    /// `hyprland.activeworkspace` only reports the FOCUSED monitor, so a single
+    /// global value left the other screen with no active workspace at all and
+    /// its dot fell back to slot 1.
+    #[test]
+    fn active_workspace_is_independent_per_output() {
+        let mut bar = two_output_bar();
+        bar.config.workspaces.shown = 10;
+        // Hyprland reports one active workspace per monitor.
+        bar.state.active_by_output.insert("eDP-1".into(), 2);
+        bar.state.active_by_output.insert("HDMI-A-1".into(), 12);
+        // The global value describes only the focused monitor (the TV).
+        bar.state.active_workspace = 12;
+
+        assert_eq!(bar.active_on("eDP-1"), 2, "laptop active workspace");
+        assert_eq!(bar.active_on("HDMI-A-1"), 12, "TV active workspace");
+
+        // The laptop's dot must sit on ITS active workspace (2), not on the
+        // TV's, and not on the slot-1 fallback.
+        let laptop_active: Vec<i64> = bar
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.monitor == "eDP-1" && w.id == bar.active_on("eDP-1"))
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(laptop_active, vec![2], "the laptop dot must be on workspace 2");
+
+        // The TV's dot must sit on its own active workspace (12 = its slot 2).
+        let tv_active: Vec<i64> = bar
+            .state
+            .workspaces
+            .iter()
+            .filter(|w| w.monitor == "HDMI-A-1" && w.id == bar.active_on("HDMI-A-1"))
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(tv_active, vec![12], "the TV dot must be on workspace 12");
+    }
+
+    /// Without a per-output entry the bar must fall back to the global value
+    /// instead of painting nothing.
+    #[test]
+    fn active_workspace_falls_back_to_the_global_value() {
+        let mut bar = two_output_bar();
+        bar.state.active_workspace = 11;
+        assert_eq!(bar.active_on("HDMI-A-1"), 11);
+        assert_eq!(bar.active_on("eDP-1"), 11);
+    }
+
+    #[test]
+    fn animations_are_independent_per_output() {
+        let mut bar = two_output_bar();
+        bar.config.workspaces.shown = 10;
+        // Both screens start on their first slot.
+        bar.anim_for("eDP-1").ind_lead.snap(0.0);
+        bar.anim_for("eDP-1").ind_trail.snap(0.0);
+        bar.anim_for("HDMI-A-1").ind_lead.snap(0.0);
+        bar.anim_for("HDMI-A-1").ind_trail.snap(0.0);
+
+        // The user moves to workspace 12, which is slot 2 of the TV.
+        bar.set_active_workspace(12);
+
+        // The TV's pill heads for slot 2…
+        let tv_target = bar.anim_of("HDMI-A-1").unwrap().indicator_target;
+        assert!(
+            (tv_target - 1.0).abs() < 0.001,
+            "the TV pill must head for its own slot 2, got {tv_target}"
+        );
+        // …and the laptop's pill does not move at all.
+        let laptop_target = bar.anim_of("eDP-1").unwrap().indicator_target;
+        assert!(
+            laptop_target.abs() < 0.001,
+            "the laptop pill must stay on slot 1, got {laptop_target}"
+        );
+
+        for _ in 0..400 {
+            bar.animate(0.016);
+        }
+        assert!((bar.anim_of("HDMI-A-1").unwrap().ind_lead.value() - 1.0).abs() < 0.01);
+        assert!(bar.anim_of("eDP-1").unwrap().ind_lead.value().abs() < 0.01);
+    }
+
+    /// A workspace change on one output must not touch the other's occupancy.
+    #[test]
+    fn occupancy_is_independent_per_output() {
+        let mut bar = two_output_bar();
+        bar.config.workspaces.shown = 10;
+        bar.anim_for("eDP-1");
+        bar.anim_for("HDMI-A-1");
+        for _ in 0..200 {
+            bar.animate(0.016);
+        }
+        // eDP-1 has only workspace 2 (vivaldi), so it is the laptop's slot 1.
+        // The TV has 11 and 12, which are its slots 1 and 2.
+        let laptop = bar.anim_of("eDP-1").unwrap();
+        let tv = bar.anim_of("HDMI-A-1").unwrap();
+        assert!(
+            (laptop.occ[0].value() - 1.0).abs() < 0.01,
+            "laptop slot 1 must be occupied, got {}",
+            laptop.occ[0].value()
+        );
+        assert!(
+            laptop.occ[1].value().abs() < 0.01,
+            "laptop slot 2 must stay empty, got {}",
+            laptop.occ[1].value()
+        );
+        assert!(
+            (tv.occ[0].value() - 1.0).abs() < 0.01 && (tv.occ[1].value() - 1.0).abs() < 0.01,
+            "TV slots 1 and 2 must be occupied, got {} and {}",
+            tv.occ[0].value(),
+            tv.occ[1].value()
+        );
+    }
+
+    #[test]
+    fn each_output_numbers_its_own_workspaces_from_one() {
+        let mut bar = two_output_bar();
+        bar.surface_output = "HDMI-A-1".into();
+        // Workspace 11 is the FIRST workspace of the TV, so it reads 1.
+        assert_eq!(bar.local_slot_of(11), Some(1));
+        assert_eq!(bar.local_slot_of(12), Some(2));
+        // A workspace of the other output has no slot here.
+        assert_eq!(bar.local_slot_of(2), None);
+
+        bar.surface_output = "eDP-1".into();
+        assert_eq!(bar.local_slot_of(2), Some(1));
+        assert_eq!(bar.local_slot_of(11), None);
+    }
+
+    /// The bar shows `shown` slots at a time (5 by default) and pages to the
+    /// next block when the active workspace crosses the boundary: 1-5, then
+    /// 6-10. Paging must follow the LOCAL slot of each screen, not the global
+    /// Hyprland id, or the TV would page on the laptop's numbering.
+    #[test]
+    fn workspaces_page_in_blocks_of_five_per_output() {
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        // Ten workspaces on the laptop (1-10) and ten on the TV (11-20).
+        bar.state.workspaces = (1..=10)
+            .map(|id| Workspace {
+                id,
+                name: id.to_string(),
+                monitor: "eDP-1".into(),
+                ..Default::default()
+            })
+            .chain((11..=20).map(|id| Workspace {
+                id,
+                name: (id - 10).to_string(),
+                monitor: "HDMI-A-1".into(),
+                ..Default::default()
+            }))
+            .collect();
+
+        let (_surf, cr) = test_context(80, 900);
+        let theme = Theme::default();
+
+        // Laptop on workspace 3: the first page (1-5) is shown.
+        bar.state.active_by_output.insert("eDP-1".into(), 3);
+        bar.state.active_by_output.insert("HDMI-A-1".into(), 11);
+        bar.draw(&cr, &theme, test_size(80, 900));
+        let page1: Vec<i64> = bar.ws_hits.iter().map(|h| h.4).collect();
+        assert_eq!(page1.len(), 5, "exactly 5 slots per page, got {page1:?}");
+        assert_eq!(page1, vec![1, 2, 3, 4, 5], "first page must be 1-5");
+
+        // Laptop moves to workspace 6: the bar pages to 6-10.
+        bar.state.active_by_output.insert("eDP-1".into(), 6);
+        bar.draw(&cr, &theme, test_size(80, 900));
+        let page2: Vec<i64> = bar.ws_hits.iter().map(|h| h.4).collect();
+        assert_eq!(page2.len(), 5, "exactly 5 slots per page, got {page2:?}");
+        assert_eq!(page2, vec![6, 7, 8, 9, 10], "second page must be 6-10");
+
+        // The TV is on its own workspace 11 (its local slot 1), so it stays on
+        // ITS first page (11-15) even though the laptop paged to 6-10.
+        bar.draw(
+            &cr,
+            &theme,
+            SurfaceSize {
+                width: 80,
+                height: 900,
+                scale: 1,
+                output: maple_core::OutputName::new("HDMI-A-1"),
+            },
+        );
+        let tv_page: Vec<i64> = bar.ws_hits.iter().map(|h| h.4).collect();
+        assert_eq!(tv_page.len(), 5, "exactly 5 slots per page, got {tv_page:?}");
+        assert_eq!(
+            tv_page,
+            vec![11, 12, 13, 14, 15],
+            "the TV must page on its own numbering"
+        );
+    }
+
+    #[test]
+    fn each_bar_lists_only_its_own_outputs_workspaces() {
+        let mut bar = two_output_bar();
+        bar.config.workspaces.shown = 10;
+        bar.state.active_workspace = 12;
+
+        let (_surf, cr) = test_context(80, 900);
+        let theme = Theme::default();
+
+        // TV surface: slots 1 and 2 are mpv and firefox, never vivaldi.
+        bar.surface_output = "HDMI-A-1".into();
+        bar.draw(
+            &cr,
+            &theme,
+            SurfaceSize {
+                width: 80,
+                height: 900,
+                scale: 1,
+                output: maple_core::OutputName::new("HDMI-A-1"),
+            },
+        );
+        let tv_hits: Vec<i64> = bar.ws_hits.iter().map(|h| h.4).collect();
+        assert!(
+            tv_hits.contains(&11) && tv_hits.contains(&12),
+            "TV slots: {tv_hits:?}"
+        );
+        assert!(
+            !tv_hits.contains(&2),
+            "the TV bar listed the laptop's workspace: {tv_hits:?}"
+        );
+
+        // Laptop surface: only workspace 2, never the TV's 11/12.
+        bar.surface_output = "eDP-1".into();
+        bar.draw(&cr, &theme, test_size(80, 900));
+        let laptop_hits: Vec<i64> = bar.ws_hits.iter().map(|h| h.4).collect();
+        assert!(laptop_hits.contains(&2), "laptop slots: {laptop_hits:?}");
+        assert!(
+            !laptop_hits.contains(&11) && !laptop_hits.contains(&12),
+            "the laptop bar listed the TV's workspaces: {laptop_hits:?}"
+        );
     }
 
     /// Build a cairo context backed by an in-memory image, so `draw()` can be
@@ -2441,12 +3926,19 @@ mod tests {
         }
     }
 
+    /// Let the tray panel/menu animations finish, as the tick loop would.
+    fn settle_tray_anims(bar: &mut Bar) {
+        bar.tray_reveal.snap(1.0);
+        bar.tray_menu_reveal.snap(1.0);
+    }
+
     fn tray_item(n: usize) -> TrayItem {
         TrayItem {
             service: format!("org.example.App{n}"),
             path: "/StatusNotifierItem".into(),
             title: format!("App {n}"),
             icon: String::new(),
+            ..Default::default()
         }
     }
 
@@ -2476,7 +3968,9 @@ mod tests {
         );
         assert!(matches!(flow, Flow::Redraw), "opening the box must repaint");
         assert!(bar.tray_open, "the chevron click must open the box");
+        assert!(bar.tray_reveal.is_running(), "the panel animates open instead of snapping");
 
+        settle_tray_anims(&mut bar);
         bar.draw(&cr, &theme, size);
         assert_eq!(bar.tray_box_hits.len(), 2, "the box lists exactly the hidden icons");
         assert_eq!(bar.tray_box_hits[0].4, "org.example.App3");
@@ -2490,15 +3984,328 @@ mod tests {
 
     /// With few icons there is nothing to overflow: no chevron, no box.
     #[test]
-    fn tray_without_overflow_has_no_chevron() {
+    fn tray_panel_is_always_openable() {
         let mut bar = Bar::new();
         bar.config.workspaces.shown = 5;
         bar.state.tray = (0..2).map(tray_item).collect();
         let theme = Theme::default();
-        let (_surf, cr) = test_context(46, 1080);
-        bar.draw(&cr, &theme, test_size(46, 1080));
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
         assert_eq!(bar.tray_hits.len(), 2);
-        assert!(bar.tray_toggle_hit.is_none(), "no chevron when every icon fits");
+        // The panel is the drop target icons are dragged INTO, so the chevron
+        // exists even when every icon currently fits on the bar.
+        let (hx, hy, hw, hh) = bar
+            .tray_toggle_hit
+            .expect("the tray panel must be openable even with no overflow");
+        bar.event(ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0), &theme);
+        assert!(bar.tray_open, "the chevron opens the panel");
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        assert!(bar.tray_box_rect.is_some(), "the empty panel is still drawn as a drop target");
+        assert!(bar.tray_box_hits.is_empty(), "no icons inside yet");
+    }
+
+    /// Dragging an icon from the bar into the open panel moves it there.
+    #[test]
+    fn dragging_an_icon_from_the_bar_into_the_panel_moves_it() {
+        let tmp = std::env::temp_dir().join(format!("maple-tray-in-{}.json", std::process::id()));
+        std::env::set_var("MAPLE_TRAY_PREFS", &tmp);
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.tray = (0..2).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
+
+        let (hx, hy, hw, hh, service, path) = bar.tray_hits[0].clone();
+        let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+        bar.event(ModuleEvent::PointerPress(1, cx, cy), &theme);
+        bar.event(ModuleEvent::PointerMove(cx + 20.0, cy), &theme);
+        assert!(bar.tray_drag.is_some(), "moving with the button down starts a drag");
+        assert!(bar.tray_open, "the panel opens by itself to become the drop target");
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        let (bx, by, bw, bh) = bar.tray_box_rect.expect("panel rect");
+        bar.event(ModuleEvent::PointerMove(bx + bw / 2.0, by + bh / 2.0), &theme);
+        bar.event(ModuleEvent::PointerRelease(1, bx + bw / 2.0, by + bh / 2.0), &theme);
+        assert!(
+            bar.tray_unpinned.contains(&format!("{service}{path}")),
+            "dropping inside the panel moves the icon there: {:?}",
+            bar.tray_unpinned
+        );
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_hits.len(), 1, "the icon left the bar");
+        assert_eq!(bar.tray_box_hits.len(), 1, "and now lives in the panel");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+
+    /// Windows-style drag: an icon dragged out of the overflow box onto the
+    /// bar is pinned there, and the choice is remembered.
+    #[test]
+    fn dragging_an_icon_out_of_the_box_pins_it_to_the_bar() {
+        let tmp = std::env::temp_dir().join(format!("maple-tray-{}.json", std::process::id()));
+        std::env::set_var("MAPLE_TRAY_PREFS", &tmp);
+        let mut bar = Bar::new();
+        bar.config.workspaces.shown = 5;
+        bar.state.tray = (0..5).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+
+        bar.draw(&cr, &theme, size);
+        let (hx, hy, hw, hh) = bar.tray_toggle_hit.expect("chevron rect");
+        bar.event(ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0), &theme);
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_box_hits.len(), 2, "two icons live in the box");
+
+        let (bx, by, bw, bh, service, path) = bar.tray_box_hits[0].clone();
+        let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+        bar.event(ModuleEvent::PointerPress(1, cx, cy), &theme);
+        bar.event(ModuleEvent::PointerMove(cx - 30.0, cy), &theme);
+        assert!(bar.tray_drag.is_some(), "moving with the button down starts a drag");
+        bar.event(ModuleEvent::PointerRelease(1, 20.0, cy), &theme);
+        assert!(bar.tray_drag.is_none(), "the drag ends on release");
+        assert!(
+            bar.tray_pinned.contains(&format!("{service}{path}")),
+            "dropping on the bar pins the icon: {:?}",
+            bar.tray_pinned
+        );
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_hits.len(), TRAY_VISIBLE, "the bar keeps its visible slots");
+        assert!(
+            bar.tray_hits.iter().any(|h| h.4 == service && h.5 == path),
+            "the pinned icon now sits on the bar: {:?}",
+            bar.tray_hits.iter().map(|h| h.4.clone()).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Right click opens the context menu with the app actions, including the
+    /// ones that close the program.
+    #[test]
+    fn right_click_opens_the_tray_menu_with_close_options() {
+        let tmp = std::env::temp_dir().join(format!("maple-tray-menu-{}.json", std::process::id()));
+        std::env::set_var("MAPLE_TRAY_PREFS", &tmp);
+        let mut bar = Bar::new();
+        bar.state.tray = (0..2).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
+
+        let (hx, hy, hw, hh, service, path) = bar.tray_hits[0].clone();
+        let flow = bar.event(ModuleEvent::PointerPress(3, hx + hw / 2.0, hy + hh / 2.0), &theme);
+        assert!(matches!(flow, Flow::Redraw), "the menu must repaint");
+        let menu = bar.tray_menu.clone().expect("right click opens the menu");
+        assert!(menu.actions.contains(&TrayMenuAction::Open));
+        assert!(menu.actions.contains(&TrayMenuAction::CloseWindow));
+        assert!(menu.actions.contains(&TrayMenuAction::Quit));
+        assert!(menu.actions.contains(&TrayMenuAction::Pin));
+        assert!(bar.tray_menu_reveal.is_running(), "the menu animates open");
+
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_menu_rows.len(), menu.actions.len());
+        let (rx, ry, rw, rh, _) = bar
+            .tray_menu_rows
+            .iter()
+            .find(|r| r.4 == TrayMenuAction::Pin)
+            .cloned()
+            .expect("pin row");
+        bar.event(ModuleEvent::PointerPress(1, rx + rw / 2.0, ry + rh / 2.0), &theme);
+        assert!(bar.tray_menu.is_none(), "the menu closes after a row is clicked");
+        assert!(
+            bar.tray_pinned.contains(&format!("{service}{path}")),
+            "the pin row pins the item"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// The overflow box must grow to the RIGHT of the bar: clamped to the bar
+    /// column it was a 42px sliver where the app names were clipped away.
+    #[test]
+    fn overflow_box_is_drawn_outside_the_bar_column() {
+        let mut bar = Bar::new();
+        bar.state.tray = (0..5).map(tray_item).collect();
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
+        let (hx, hy, hw, hh) = bar.tray_toggle_hit.expect("chevron rect");
+        bar.event(ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0), &theme);
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        let (bx, by, bw, bh) = bar.tray_box_rect.expect("box rect");
+        let bar_w = theme.px(theme.sizes.vertical_bar_width as f64);
+        assert!(bx >= bar_w, "the box starts right of the bar: bx={bx} bar_w={bar_w}");
+        // 2 hidden icons -> 2 columns, 1 row: the matrix is sized to its icons.
+        let cell = theme.px(TRAY_BOX_CELL);
+        let pad = theme.px(TRAY_BOX_PAD);
+        assert!(
+            (bw - (pad * 2.0 + cell * 2.0)).abs() < 0.5,
+            "the matrix is sized to its icons: bw={bw}"
+        );
+        assert!(
+            (bh - (pad * 2.0 + cell)).abs() < 0.5,
+            "the matrix is sized to its icons: bh={bh}"
+        );
+        assert!(by >= 0.0 && by + bh <= 1080.0, "the box stays on screen");
+    }
+
+
+    /// The matrix resizes itself to the number of programs: 1 icon is a 1x1
+    /// cell, 4 are 2x2, 9 are 3x3 and 16+ keep 4 columns growing downwards.
+    #[test]
+    fn tray_matrix_autoresizes_to_the_number_of_programs() {
+        assert_eq!(tray_grid_cols(0), 1);
+        assert_eq!(tray_grid_cols(1), 1);
+        assert_eq!(tray_grid_cols(2), 2);
+        assert_eq!(tray_grid_cols(4), 2);
+        assert_eq!(tray_grid_cols(5), 3);
+        assert_eq!(tray_grid_cols(9), 3);
+        assert_eq!(tray_grid_cols(10), 4);
+        assert_eq!(tray_grid_cols(16), 4);
+        assert_eq!(tray_grid_cols(40), 4);
+
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        let mut sizes = Vec::new();
+        for n in [1usize, 4, 9] {
+            let mut bar = Bar::new();
+            bar.state.tray = (0..n).map(tray_item).collect();
+            // Everything lives in the panel: nothing pinned to the bar.
+            bar.tray_unpinned = bar.state.tray.iter().map(|i| i.key()).collect();
+            bar.tray_open = true;
+        bar.tray_reveal.snap(1.0);
+            bar.tray_reveal.snap(1.0);
+            bar.draw(&cr, &theme, size);
+            let (_, _, bw, bh) = bar.tray_box_rect.expect("panel rect");
+            sizes.push((n, bw, bh));
+            assert_eq!(bar.tray_box_hits.len(), n, "every icon is in the matrix");
+        }
+        // 1 icon: one cell. 4: 2x2. 9: 3x3. The panel grows with the count.
+        assert!(sizes[0].1 < sizes[1].1, "2x2 is wider than 1x1: {sizes:?}");
+        assert!(sizes[1].1 < sizes[2].1, "3x3 is wider than 2x2: {sizes:?}");
+        assert!(sizes[0].2 < sizes[1].2, "2x2 is taller than 1x1: {sizes:?}");
+        assert!(sizes[1].2 < sizes[2].2, "3x3 is taller than 2x2: {sizes:?}");
+    }
+
+    /// Icons can be reorganised freely inside the matrix by dragging one onto
+    /// another cell, and the new order is remembered.
+    #[test]
+    fn dragging_inside_the_matrix_reorders_the_icons() {
+        let tmp = std::env::temp_dir().join(format!("maple-tray-order-{}.json", std::process::id()));
+        std::env::set_var("MAPLE_TRAY_PREFS", &tmp);
+        let mut bar = Bar::new();
+        bar.state.tray = (0..4).map(tray_item).collect();
+        bar.tray_unpinned = bar.state.tray.iter().map(|i| i.key()).collect();
+        bar.tray_open = true;
+        bar.tray_reveal.snap(1.0);
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
+        assert_eq!(bar.tray_box_hits.len(), 4);
+
+        let first = bar.tray_box_hits[0].clone();
+        let last = bar.tray_box_hits[3].clone();
+        let (fx, fy) = (first.0 + first.2 / 2.0, first.1 + first.3 / 2.0);
+        let (lx, ly) = (last.0 + last.2 / 2.0, last.1 + last.3 / 2.0);
+        bar.event(ModuleEvent::PointerPress(1, fx, fy), &theme);
+        bar.event(ModuleEvent::PointerMove(lx, ly), &theme);
+        assert!(bar.tray_drag.is_some(), "the drag started");
+        bar.event(ModuleEvent::PointerRelease(1, lx, ly), &theme);
+        assert!(bar.tray_drag.is_none(), "the drag ended");
+
+        bar.draw(&cr, &theme, size);
+        let order: Vec<String> = bar.tray_box_hits.iter().map(|h| h.4.clone()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "org.example.App1",
+                "org.example.App2",
+                "org.example.App3",
+                "org.example.App0"
+            ],
+            "the dragged icon took the target slot: {order:?}"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+
+    /// The context menu must open BESIDE the icon, never on top of it: the
+    /// card starts to the right of the panel that holds the icon.
+    #[test]
+    fn tray_menu_opens_beside_the_icon_without_covering_it() {
+        let tmp = std::env::temp_dir().join(format!("maple-tray-beside-{}.json", std::process::id()));
+        std::env::set_var("MAPLE_TRAY_PREFS", &tmp);
+        let mut bar = Bar::new();
+        bar.state.tray = (0..4).map(tray_item).collect();
+        bar.tray_unpinned = bar.state.tray.iter().map(|i| i.key()).collect();
+        bar.tray_open = true;
+        bar.tray_reveal.snap(1.0);
+        let theme = Theme::default();
+        let (_surf, cr) = test_context(432, 1080);
+        let size = test_size(432, 1080);
+        bar.draw(&cr, &theme, size);
+
+        let (ix, iy, iw, ih, _, _) = bar.tray_box_hits[0].clone();
+        bar.event(
+            ModuleEvent::PointerPress(3, ix + iw / 2.0, iy + ih / 2.0),
+            &theme,
+        );
+        settle_tray_anims(&mut bar);
+        bar.draw(&cr, &theme, size);
+        let (mx, my, mw, mh) = bar.tray_menu_rect.expect("menu rect");
+        let (bx, _, bw, _) = bar.tray_box_rect.expect("panel rect");
+        assert!(
+            mx >= bx + bw,
+            "the menu starts right of the panel: mx={mx} panel_right={}",
+            bx + bw
+        );
+        assert!(
+            mx >= ix + iw,
+            "the menu never covers the icon: mx={mx} icon_right={}",
+            ix + iw
+        );
+        assert!(
+            my <= iy + ih && my + mh >= iy,
+            "the menu is vertically aligned with the icon: my={my} icon_y={iy}"
+        );
+        assert!(mx + mw <= 432.0, "the menu fits inside the surface: {mx}+{mw}");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// The panel and menu animations follow the global animation scale: with
+    /// animations disabled (speed 0) they snap open instead of animating.
+    #[test]
+    fn tray_animations_respect_the_global_animation_scale() {
+        let mut bar = Bar::new();
+        bar.state.tray = (0..5).map(tray_item).collect();
+        let mut theme = Theme::default();
+        theme.animation = maple_theme::Animation::default().scaled(0.0);
+        let (_surf, cr) = test_context(346, 1080);
+        let size = test_size(346, 1080);
+        bar.draw(&cr, &theme, size);
+        let (hx, hy, hw, hh) = bar.tray_toggle_hit.expect("chevron rect");
+        bar.event(
+            ModuleEvent::PointerPress(1, hx + hw / 2.0, hy + hh / 2.0),
+            &theme,
+        );
+        assert!(bar.tray_open, "the chevron opens the panel");
+        // One tick is enough: the duration is 0, so it lands on the target.
+        bar.event(ModuleEvent::Tick, &theme);
+        assert_eq!(
+            bar.tray_reveal.value(),
+            1.0,
+            "disabled animations must snap the panel open"
+        );
+        assert!(!bar.tray_reveal.is_running());
     }
 
     /// The bar must paint its top zones (workspaces, resources, clock) even
